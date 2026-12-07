@@ -1,12 +1,12 @@
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{RefCell, RefMut};
 #[cfg(feature = "rules-profiling")]
 use std::iter;
-use std::mem::{MaybeUninit, transmute};
+use std::marker::PhantomData;
+use std::mem::transmute;
 #[cfg(feature = "rules-profiling")]
 use std::ops::AddAssign;
 use std::ops::ControlFlow;
-use std::ops::{Deref, Range};
+use std::ops::{Deref, Range, RangeInclusive};
 use std::pin::Pin;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -21,23 +21,23 @@ use bitvec::vec::BitVec;
 use bstr::{BString, ByteSlice};
 use indexmap::IndexMap;
 use protobuf::{MessageDyn, MessageFull};
-use regex_automata::meta::Regex;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::compiler::{
-    NamespaceId, PatternId, RegexId, RegexSetId, RuleId, Rules, SubPattern,
+    NamespaceId, PatternId, RegExpId, RuleId, Rules, SubPattern,
     SubPatternAtom, SubPatternFlags, SubPatternId,
 };
 use crate::errors::VariableError;
+use crate::modules::ModuleState;
+use crate::re::CodeLoc;
 use crate::re::fast::FastVM;
-
 use crate::re::hir::ChainedPatternGap;
 use crate::re::thompson::PikeVM;
 #[cfg(feature = "rules-profiling")]
 use crate::scanner::ProfilingData;
 use crate::scanner::matches::{
-    AddResult, Match, PatternMatches, UnconfirmedMatch,
+    AddResult, Match, PatternMatches, UnconfirmedMatch, UnconfirmedMatches,
 };
 #[cfg(feature = "rules-profiling")]
 use crate::scanner::profiling::BoundedTopK;
@@ -83,12 +83,17 @@ pub(crate) struct MatchTracker<'r> {
     pub pattern_matches: PatternMatches,
     /// Contains matches for subpatterns that are part of a chain but
     /// the whole chain has not been confirmed yet
-    pub unconfirmed_matches: FxHashMap<SubPatternId, Vec<UnconfirmedMatch>>,
+    pub unconfirmed_matches: FxHashMap<SubPatternId, UnconfirmedMatches>,
     /// Patterns that have been disabled, either because they have reached
     /// the maximum number of matches or because they are meant to be ignored
     /// during this scan because they belong to some rule that we know that
     /// can't match.
     pub disabled_patterns: BitVec,
+    /// When scanning in multi-block mode, records the absolute ranges of
+    /// matches newly inserted or extended during the current block so
+    /// [`crate::scanner::blocks::Scanner`] can extract snippets in
+    /// `O(block_matches)` time without rescanning historical matches.
+    pub block_matches: Option<Vec<Range<usize>>>,
     /// The rules that are being used during the scan.
     pub compiled_rules: &'r Rules,
     /// Indicates whether fast mode is enabled. In fast mode the scanner
@@ -97,17 +102,30 @@ pub(crate) struct MatchTracker<'r> {
     /// total number of matches). The drawback is that the user can't retrieve
     /// all the matches for a give pattern.
     pub fast_scan: bool,
+    /// When [`HEARTBEAT_COUNTER`] is greater than or equal to this value, the
+    /// scan is aborted due to a timeout.
+    pub deadline: u64,
+}
+
+impl MatchTracker<'_> {
+    /// Returns true if the deadline for the current scan has been reached.
+    #[inline]
+    pub(crate) fn deadline_reached(&self) -> bool {
+        HEARTBEAT_COUNTER.load(Ordering::Relaxed) >= self.deadline
+    }
 }
 
 /// Structure that holds information about WASM memories and variables used
 /// during the scan.
 pub(crate) struct WasmState {
-    pub module: MaybeUninit<Instance>,
+    pub module: Option<Instance>,
     pub main_func: Option<TypedFunc<(), i32>>,
     pub main_memory: Option<wasm::runtime::Memory>,
     pub filesize: Option<Global>,
     pub pattern_search_done: Option<Global>,
     pub store: NonNull<Store<ScanContext<'static, 'static>>>,
+    pub num_rules: u32,
+    pub num_patterns: u32,
 }
 
 impl WasmState {
@@ -116,6 +134,63 @@ impl WasmState {
         &mut self,
     ) -> &'a mut Store<ScanContext<'static, 'static>> {
         unsafe { self.store.as_mut() }
+    }
+
+    /// Returns an immutable [`BitSlice`] of length `self.num_rules` backed by
+    /// the matching-rules bitmap in WASM linear memory.
+    #[inline]
+    pub(crate) fn rules_bitmap(&self) -> &BitSlice<u8, Lsb0> {
+        let num_rules = self.num_rules as usize;
+        let main_mem =
+            self.main_memory.unwrap().data(unsafe { self.store.as_ref() });
+        let base = MATCHING_RULES_BITMAP_BASE as usize;
+        let bits = BitSlice::<u8, Lsb0>::from_slice(
+            &main_mem[base..base + num_rules.div_ceil(8)],
+        );
+        &bits[0..num_rules]
+    }
+
+    /// Returns a mutable [`BitSlice`] of length `self.num_rules` backed by the
+    /// matching-rules bitmap in WASM linear memory.
+    #[inline]
+    pub(crate) fn rules_bitmap_mut(&mut self) -> &mut BitSlice<u8, Lsb0> {
+        let num_rules = self.num_rules as usize;
+        let store = unsafe { self.store.as_mut() };
+        let main_mem = self.main_memory.unwrap().data_mut(store);
+        let base = MATCHING_RULES_BITMAP_BASE as usize;
+        let bits = BitSlice::<u8, Lsb0>::from_slice_mut(
+            &mut main_mem[base..base + num_rules.div_ceil(8)],
+        );
+        &mut bits[0..num_rules]
+    }
+
+    /// Returns a mutable [`BitSlice`] of length `self.num_patterns` backed by
+    /// the matching-patterns bitmap in WASM linear memory (immediately
+    /// following the matching-rules bitmap).
+    #[inline]
+    pub(crate) fn patterns_bitmap_mut(&mut self) -> &mut BitSlice<u8, Lsb0> {
+        let num_rules = self.num_rules as usize;
+        let num_patterns = self.num_patterns as usize;
+        let store = unsafe { self.store.as_mut() };
+        let main_mem = self.main_memory.unwrap().data_mut(store);
+        let base = MATCHING_RULES_BITMAP_BASE as usize + num_rules.div_ceil(8);
+        let bits = BitSlice::<u8, Lsb0>::from_slice_mut(
+            &mut main_mem[base..base + num_patterns.div_ceil(8)],
+        );
+        &mut bits[0..num_patterns]
+    }
+
+    /// Zeroes both the matching-rules and matching-patterns bitmaps in WASM
+    /// linear memory in a single contiguous byte fill.
+    #[inline]
+    pub(crate) fn clear_bitmaps(&mut self) {
+        let num_rules = self.num_rules as usize;
+        let num_patterns = self.num_patterns as usize;
+        let store = unsafe { self.store.as_mut() };
+        let mem = self.main_memory.unwrap().data_mut(store);
+        let base = MATCHING_RULES_BITMAP_BASE as usize;
+        let len = num_rules.div_ceil(8) + num_patterns.div_ceil(8);
+        mem[base..base + len].fill(0);
     }
 }
 
@@ -127,7 +202,7 @@ pub struct ScanContext<'r, 'd> {
     /// the evaluation of rule conditions. Handles are opaque integer values
     /// that can be passed to and received from WASM code. Each handle identify
     /// an object (string, struct, array or map).
-    pub(crate) runtime_objects: IndexMap<RuntimeObjectHandle, RuntimeObject>,
+    pub(crate) runtime_objects: FxHashMap<RuntimeObjectHandle, RuntimeObject>,
     /// The time that can be spent in a scan operation, including the
     /// execution of the rule conditions.
     pub(crate) scan_timeout: Option<Duration>,
@@ -149,8 +224,6 @@ pub struct ScanContext<'r, 'd> {
     /// Number of private rules that have matched. This will be equal to or
     /// less than the length of `matching_rules`.
     pub(crate) num_matching_private_rules: usize,
-    /// Number of private rules that did not match.
-    pub(crate) num_non_matching_private_rules: usize,
     /// Compiled rules for this scan.
     pub(crate) compiled_rules: &'r Rules,
     /// Structure that contains top-level symbols, like module names
@@ -171,25 +244,11 @@ pub struct ScanContext<'r, 'd> {
     /// values are the protobuf messages set with [`Scanner::set_module_output`].
     pub(crate) user_provided_module_outputs:
         FxHashMap<String, Box<dyn MessageDyn>>,
+    /// Per-scan state kept by modules (such as memoized function results and
+    /// parsed module metadata). Cleared in [`Self::reset`] before every scan.
+    pub(crate) module_state: RefCell<ModuleState>,
     /// Match tracker structure that holds unconfirmed and confirmed matches.
     pub(crate) tracker: MatchTracker<'r>,
-    /// When [`HEARTBEAT_COUNTER`] is larger than this value, the scan is
-    /// aborted due to a timeout.
-    pub(crate) deadline: u64,
-    /// Hash map that serves as a cache for regexps used in expressions like
-    /// `some_var matches /foobar/`. Compiling a regexp is an expensive
-    /// operation. Instead of compiling the regexp each time the expression
-    /// is evaluated, it is compiled the first time and stored in this hash
-    /// map.
-    pub(crate) regex_cache: RefCell<FxHashMap<RegexId, Regex>>,
-    /// Persistent cache for grouped `RegexSet` automata.
-    ///
-    /// Like individual regular expressions, compiling a multi-pattern
-    /// `RegexSet` is an expensive operation. This cache compiles the set
-    /// automata lazily upon the very first match request and preserves the
-    /// compiled automata across all subsequent scans performed by the
-    /// scanner instance.
-    pub(crate) regex_set_cache: RefCell<FxHashMap<RegexSetId, Option<Regex>>>,
     /// Engines for custom base64 alphabets used by base64 string modifiers.
     ///
     /// These engines are derived from rule literals and reused across scans.
@@ -420,32 +479,27 @@ impl ScanContext<'_, '_> {
     }
 
     /// Returns true if the regular expression identified by the given
-    /// [`RegexId`] matches `haystack`.
+    /// [`RegExpId`] matches `haystack`.
     pub(crate) fn regexp_matches(
         &self,
-        regexp_id: RegexId,
+        regexp_id: RegExpId,
         haystack: &[u8],
     ) -> bool {
-        self.regex_cache
-            .borrow_mut()
-            .entry(regexp_id)
-            .or_insert_with(|| self.compiled_rules.get_regexp(regexp_id))
-            .is_match(haystack)
+        self.compiled_rules.get_regexp(regexp_id).is_match(haystack)
     }
 
     /// Returns true if any regular expression belonging to the given
-    /// [`RegexSetId`] matches `haystack`.
+    /// [`RegExpSetId`] matches `haystack`.
     pub(crate) fn regex_set_matches(
         &self,
-        set_id: crate::compiler::RegexSetId,
+        set_id: crate::compiler::RegExpSetId,
         haystack: &[u8],
     ) -> bool {
-        if let Some(regex_set) = self
-            .regex_set_cache
-            .borrow_mut()
-            .entry(set_id)
-            .or_insert_with(|| self.compiled_rules.get_regex_set(set_id))
-        {
+        // The compiled set automaton is cached on the shared `Rules`, so it is
+        // built once and reused by every scanner. If the set could not be
+        // compiled into a single automaton, fall back to matching each
+        // individual regexp.
+        if let Some(regex_set) = self.compiled_rules.get_regex_set(set_id) {
             return regex_set.is_match(haystack);
         }
 
@@ -473,6 +527,18 @@ impl ScanContext<'_, '_> {
     pub(crate) fn module_output<T: MessageFull>(&self) -> Option<&T> {
         let m = self.module_outputs.get(T::descriptor().full_name())?.as_ref();
         <dyn MessageDyn>::downcast_ref(m)
+    }
+
+    /// Returns the state of type `T` kept by a module for the current scan.
+    ///
+    /// Initialized with `T::default()` on first access unless the module's
+    /// `main` function already populated it via `ModuleContext::module_state`.
+    #[allow(dead_code)]
+    pub(crate) fn module_state<T>(&self) -> RefMut<'_, T>
+    where
+        T: Default + Send + Sync + 'static,
+    {
+        RefMut::map(self.module_state.borrow_mut(), ModuleState::get_mut)
     }
 
     pub(crate) fn console_log(&mut self, message: String) {
@@ -510,34 +576,37 @@ impl ScanContext<'_, '_> {
         Ok(self)
     }
 
+    #[inline]
+    fn store_rc<T>(
+        &mut self,
+        rc: Rc<T>,
+        wrap: fn(Rc<T>) -> RuntimeObject,
+    ) -> RuntimeObjectHandle {
+        let handle = RuntimeObjectHandle(Rc::as_ptr(&rc) as i64);
+        self.runtime_objects.entry(handle).or_insert_with(|| wrap(rc));
+        handle
+    }
+
     pub(crate) fn store_struct(
         &mut self,
         s: Rc<Struct>,
     ) -> RuntimeObjectHandle {
-        let obj_ref = RuntimeObjectHandle(Rc::<Struct>::as_ptr(&s) as i64);
-        self.runtime_objects.insert_full(obj_ref, RuntimeObject::Struct(s));
-        obj_ref
+        self.store_rc(s, RuntimeObject::Struct)
     }
 
     pub(crate) fn store_array(&mut self, a: Rc<Array>) -> RuntimeObjectHandle {
-        let obj_ref = RuntimeObjectHandle(Rc::<Array>::as_ptr(&a) as i64);
-        self.runtime_objects.insert_full(obj_ref, RuntimeObject::Array(a));
-        obj_ref
+        self.store_rc(a, RuntimeObject::Array)
     }
 
     pub(crate) fn store_map(&mut self, m: Rc<Map>) -> RuntimeObjectHandle {
-        let obj_ref = RuntimeObjectHandle(Rc::<Map>::as_ptr(&m) as i64);
-        self.runtime_objects.insert_full(obj_ref, RuntimeObject::Map(m));
-        obj_ref
+        self.store_rc(m, RuntimeObject::Map)
     }
 
     pub(crate) fn store_string(
         &mut self,
         s: Rc<BString>,
     ) -> RuntimeObjectHandle {
-        let obj_ref = RuntimeObjectHandle(Rc::<BString>::as_ptr(&s) as i64);
-        self.runtime_objects.insert_full(obj_ref, RuntimeObject::String(s));
-        obj_ref
+        self.store_rc(s, RuntimeObject::String)
     }
 
     /// Gets the value of the global variable `filesize`.
@@ -568,6 +637,12 @@ impl ScanContext<'_, '_> {
     pub(crate) fn set_timeout(&mut self, timeout: Duration) -> &mut Self {
         self.scan_timeout = Some(timeout);
         self
+    }
+
+    /// Returns true if the deadline for the current scan has been reached.
+    #[inline]
+    pub(crate) fn deadline_reached(&self) -> bool {
+        self.tracker.deadline_reached()
     }
 
     /// Invokes the main function, which evaluates the rules' conditions. It
@@ -674,9 +749,6 @@ impl ScanContext<'_, '_> {
     /// This clears all the information generated during the previous scan and
     /// resets the deadline for timeouts.
     pub(crate) fn reset(&mut self) {
-        let num_rules = self.compiled_rules.num_rules();
-        let num_patterns = self.compiled_rules.num_patterns();
-
         self.scan_state = ScanState::Idle;
 
         // Free all runtime objects left around by previous scans.
@@ -686,8 +758,10 @@ impl ScanContext<'_, '_> {
         self.tracker.disabled_patterns.fill(false);
 
         self.tracker.unconfirmed_matches.clear();
+        if let Some(bm) = &mut self.tracker.block_matches {
+            bm.clear();
+        }
         self.num_matching_private_rules = 0;
-        self.num_non_matching_private_rules = 0;
 
         // Clear the value of `current_struct` as it may contain a reference
         // to some struct.
@@ -695,6 +769,9 @@ impl ScanContext<'_, '_> {
 
         // Clear module outputs from previous scans.
         self.module_outputs.clear();
+
+        // Discard per-scan module state from previous scans.
+        self.module_state.get_mut().clear();
 
         // Move the matching rules to the `matching_rules` vector, leaving the
         // `matching_rules_per_ns` map empty.
@@ -713,23 +790,7 @@ impl ScanContext<'_, '_> {
         {
             self.tracker.pattern_matches.clear();
             self.matching_rules.clear();
-
-            let store = self.wasm_store_mut();
-            let mem = self.wasm.main_memory.unwrap().data_mut(store);
-
-            // Starting at MATCHING_RULES_BITMAP in main memory there's a
-            // bitmap were the N-th bit indicates if the rule with ID = N
-            // matched or not, If some rule matched in a previous call the
-            // bitmap will contain some bits set to 1 and need to be cleared.
-            let base = MATCHING_RULES_BITMAP_BASE as usize;
-            let bitmap = BitSlice::<_, Lsb0>::from_slice_mut(
-                &mut mem[base..base
-                    + num_rules.div_ceil(8)
-                    + num_patterns.div_ceil(8)],
-            );
-
-            // Set to zero all bits in the bitmap.
-            bitmap.fill(false);
+            self.wasm.clear_bitmaps();
         }
 
         // Timeout in seconds. This is either the value provided by the user or
@@ -748,7 +809,7 @@ impl ScanContext<'_, '_> {
                 )
             });
 
-        self.deadline =
+        self.tracker.deadline =
             HEARTBEAT_COUNTER.load(Ordering::Relaxed) + timeout_secs;
 
         let wasm_store = self.wasm_store_mut();
@@ -810,33 +871,20 @@ impl ScanContext<'_, '_> {
 
         let rule = self.compiled_rules.get(rule_id);
 
-        if rule.is_private {
-            self.num_non_matching_private_rules += 1;
-        }
-
         // If the rule is global, all the rules in the same namespace that
         // matched previously must be removed from the `matching_rules_per_ns`
         // map. Also, their corresponding bits in the matching rules bitmap must
         // be cleared, and `num_matching_private_rules` must be decremented if
-        // the rule was private and `num_non_matching_private_rules` incremented.
+        // the rule was private.
         if rule.is_global
             && let Some(rules) =
                 self.matching_rules_per_ns.get_mut(&rule.namespace_id)
         {
-            let store = self.wasm.store_mut();
-            let main_mem = self.wasm.main_memory.unwrap().data_mut(store);
-
-            let base = MATCHING_RULES_BITMAP_BASE as usize;
-            let num_rules = self.compiled_rules.num_rules();
-
-            let bits = BitSlice::<u8, Lsb0>::from_slice_mut(
-                &mut main_mem[base..base + num_rules.div_ceil(8)],
-            );
+            let bits = self.wasm.rules_bitmap_mut();
 
             for rule_id in rules.drain(0..) {
                 if self.compiled_rules.get(rule_id).is_private {
                     self.num_matching_private_rules -= 1;
-                    self.num_non_matching_private_rules += 1;
                 }
                 bits.set(rule_id.into(), false);
             }
@@ -880,17 +928,8 @@ impl ScanContext<'_, '_> {
             self.num_matching_private_rules += 1;
         }
 
-        let wasm_store = self.wasm_store_mut();
-        let mem = self.wasm.main_memory.unwrap().data_mut(wasm_store);
-        let num_rules = self.compiled_rules.num_rules();
-
-        let base = MATCHING_RULES_BITMAP_BASE as usize;
-        let bits = BitSlice::<u8, Lsb0>::from_slice_mut(
-            &mut mem[base..base + num_rules.div_ceil(8)],
-        );
-
         // The RuleId-th bit in the `rule_matches` bit vector is set to 1.
-        bits.set(rule_id.into(), true);
+        self.wasm.rules_bitmap_mut().set(rule_id.into(), true);
 
         // Save the time in which the evaluation of the next rule started.
         #[cfg(feature = "rules-profiling")]
@@ -918,9 +957,7 @@ impl ScanContext<'_, '_> {
                     data,
                     0,
                     |m| -> ControlFlow<ScanError> {
-                        if HEARTBEAT_COUNTER.load(Ordering::Relaxed)
-                            >= self.deadline
-                        {
+                        if self.deadline_reached() {
                             return ControlFlow::Break(ScanError::Timeout);
                         }
                         #[cfg(feature = "logging")]
@@ -949,9 +986,7 @@ impl ScanContext<'_, '_> {
             // Otherwise use the Aho-Corasick algorithm.
             _ => {
                 for ac_match in ac.daachorse.find_overlapping_iter(data) {
-                    if HEARTBEAT_COUNTER.load(Ordering::Relaxed)
-                        >= self.deadline
-                    {
+                    if self.deadline_reached() {
                         return Err(ScanError::Timeout);
                     }
                     #[cfg(feature = "logging")]
@@ -970,6 +1005,13 @@ impl ScanContext<'_, '_> {
 
         #[cfg(feature = "logging")]
         log::info!("Atom matches: {}", atom_matches);
+
+        // The deadline may have been reached while verifying the last atom
+        // match (for instance inside `verify_chain_of_matches` or
+        // `verify_regexp`), leaving matches only partially updated.
+        if self.deadline_reached() {
+            return Err(ScanError::Timeout);
+        }
 
         Ok(())
     }
@@ -1029,7 +1071,7 @@ impl ScanContext<'_, '_> {
                     sub_pattern_id,
                     sub_pattern,
                     *pattern_id,
-                    Match::new(match_range).rebase(base),
+                    Match::with_base(base, match_range),
                 );
             }
 
@@ -1052,8 +1094,7 @@ impl ScanContext<'_, '_> {
 
         match sub_pattern {
             SubPattern::Literal { pattern, flags, .. }
-            | SubPattern::LiteralChainHead { pattern, flags, .. }
-            | SubPattern::LiteralChainTail { pattern, flags, .. } => {
+            | SubPattern::LiteralChainHead { pattern, flags, .. } => {
                 let pattern = self
                     .compiled_rules
                     .literal_pool()
@@ -1067,9 +1108,45 @@ impl ScanContext<'_, '_> {
                         sub_pattern_id,
                         sub_pattern,
                         *pattern_id,
-                        Match::new(atom_pos..atom_pos + pattern.len())
-                            .rebase(base),
+                        Match::with_base(
+                            base,
+                            atom_pos..atom_pos + pattern.len(),
+                        ),
                     );
+                }
+            }
+            SubPattern::LiteralChainTail {
+                pattern,
+                chained_to,
+                gap,
+                flags,
+            } => {
+                if within_valid_distance(
+                    &self.tracker,
+                    *chained_to,
+                    base + atom_pos,
+                    gap,
+                ) {
+                    let pattern = self
+                        .compiled_rules
+                        .literal_pool()
+                        .get_bytes(*pattern)
+                        .unwrap();
+
+                    if verify_literal(pattern, scanned_data, atom_pos, *flags)
+                    {
+                        handle_sub_pattern_match(
+                            &mut self.tracker,
+                            &mut self.wasm,
+                            sub_pattern_id,
+                            sub_pattern,
+                            *pattern_id,
+                            Match::with_base(
+                                base,
+                                atom_pos..atom_pos + pattern.len(),
+                            ),
+                        );
+                    }
                 }
             }
             SubPattern::LiteralWithMask { pattern, mask, flags } => {
@@ -1109,31 +1186,89 @@ impl ScanContext<'_, '_> {
                             sub_pattern_id,
                             sub_pattern,
                             *pattern_id,
-                            Match::new(match_range).rebase(base),
+                            Match::with_base(base, match_range),
                         );
                     }
                     _ => {}
                 };
             }
             SubPattern::Regexp { flags, .. }
-            | SubPattern::RegexpChainHead { flags, .. }
-            | SubPattern::RegexpChainTail { flags, .. } => verify_regexp(
+            | SubPattern::RegexpChainHead { flags, .. } => verify_regexp(
                 &mut self.vm,
                 scanned_data,
                 atom_pos,
                 atom,
                 *flags,
                 |match_range| {
+                    if self.tracker.deadline_reached() {
+                        return ControlFlow::Break(());
+                    }
                     handle_sub_pattern_match(
                         &mut self.tracker,
                         &mut self.wasm,
                         sub_pattern_id,
                         sub_pattern,
                         *pattern_id,
-                        Match::new(match_range).rebase(base),
+                        Match::with_base(base, match_range),
                     );
+                    if self.tracker.deadline_reached() {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
                 },
             ),
+            SubPattern::RegexpChainTail { chained_to, gap, flags } => {
+                // Skip invoking the regexp VM unless `chained_to` already has
+                // an unconfirmed match within a reachable distance of the
+                // candidate tail match start.
+                //
+                // When `bck_code` is `None`, any match verified from `atom_pos`
+                // starts at `base + atom_pos` exactly. Otherwise, backward
+                // matching is bounded by both `atom_pos` and the VM's scan
+                // limit (doubled in wide mode for `PikeVM`, which counts
+                // 2-byte wide characters).
+                let max_start = base + atom_pos;
+                let min_start = if atom.bck_code().is_some() {
+                    base + atom_pos
+                        .saturating_sub(self.vm.max_bck_scan_bytes(*flags))
+                } else {
+                    max_start
+                };
+
+                if within_valid_distance_range(
+                    &self.tracker,
+                    *chained_to,
+                    min_start..=max_start,
+                    gap,
+                ) {
+                    verify_regexp(
+                        &mut self.vm,
+                        scanned_data,
+                        atom_pos,
+                        atom,
+                        *flags,
+                        |match_range| {
+                            if self.tracker.deadline_reached() {
+                                return ControlFlow::Break(());
+                            }
+                            handle_sub_pattern_match(
+                                &mut self.tracker,
+                                &mut self.wasm,
+                                sub_pattern_id,
+                                sub_pattern,
+                                *pattern_id,
+                                Match::with_base(base, match_range),
+                            );
+                            if self.tracker.deadline_reached() {
+                                ControlFlow::Break(())
+                            } else {
+                                ControlFlow::Continue(())
+                            }
+                        },
+                    );
+                }
+            }
 
             SubPattern::Xor { pattern, flags } => {
                 let pattern = self
@@ -1151,9 +1286,11 @@ impl ScanContext<'_, '_> {
                         sub_pattern_id,
                         sub_pattern,
                         *pattern_id,
-                        Match::new(atom_pos..atom_pos + pattern.len())
-                            .rebase(base)
-                            .xor_key(key),
+                        Match::with_base(
+                            base,
+                            atom_pos..atom_pos + pattern.len(),
+                        )
+                        .xor_key(key),
                     );
                 }
             }
@@ -1177,7 +1314,7 @@ impl ScanContext<'_, '_> {
                         sub_pattern_id,
                         sub_pattern,
                         *pattern_id,
-                        Match::new(match_range).rebase(base),
+                        Match::with_base(base, match_range),
                     );
                 }
             }
@@ -1220,7 +1357,7 @@ impl ScanContext<'_, '_> {
                         sub_pattern_id,
                         sub_pattern,
                         *pattern_id,
-                        Match::new(match_range).rebase(base),
+                        Match::with_base(base, match_range),
                     );
                 }
             }
@@ -1371,8 +1508,10 @@ impl ScanContext<'_, '_> {
                                 *sub_pattern_id,
                                 sub_pattern,
                                 *pattern_id,
-                                Match::new(offset..offset + pattern.len())
-                                    .rebase(base),
+                                Match::with_base(
+                                    base,
+                                    offset..offset + pattern.len(),
+                                ),
                             );
                         }
                     }
@@ -1470,11 +1609,7 @@ unsafe fn verify_literal_with_mask_simd<V: teddy::vector::Vector>(
                 offset += 16;
             }
 
-            if offset < len && !verify_chunk(len - 16) {
-                return false;
-            }
-
-            true
+            !(offset < len && !verify_chunk(len - 16))
         }
     }
 }
@@ -1564,6 +1699,81 @@ fn verify_full_word(
     true
 }
 
+/// Verifies a chained pattern when its final piece (`tail_sub_pattern_id`)
+/// matches at `tail_match`, and records every complete match found.
+///
+/// Patterns with large gaps (e.g. `{ 01 02 [-] 03 04 [-] 05 06 }` or
+/// `/foo.*bar/s`) are compiled into a linear chain of sub-patterns:
+///
+/// ```text
+///   S_0 --(gap_1)--> S_1 --(gap_2)--> ... --(gap_{k-1})--> S_{k-1}
+///   head             middle pieces                         tail (LastInChain)
+/// ```
+///
+/// Matches of `S_0 .. S_{k-2}` are accumulated in `tracker.unconfirmed_matches`
+/// as scanning proceeds left-to-right. When `S_{k-1}` matches, this function
+/// walks the chain backwards one level at a time to find every unconfirmed
+/// match in `S_0` that has at least one valid path to `tail_match`, and records
+/// each complete match `head.start..tail_match.end` via [`track_match`].
+///
+/// # Level-by-level traversal and complexity
+///
+/// Checking every match of one piece against every match of the next piece
+/// would take `O(N * M)` time (quadratic on chains of 3+ pieces). Instead,
+/// notice that when stepping backwards from one piece to the previous one, we
+/// don't care *which* match at the next piece we connect to—only whether *at
+/// least one* valid match exists—because the final reported match is always
+/// `head.start..tail_match.end`.
+///
+/// Consider a 3-piece pattern `A <gap> B <gap> C` where `C` just matched and
+/// we already know three matches of `B`—starting at offsets **100, 150, and
+/// 200** (`current_starts = [100, 150, 200]`)—can reach `C`. Now we want to
+/// check a match of `A` ending at offset **135**:
+///
+/// * **Unbounded gap** (e.g. `A [10-] B`, so `B` must start at `>= 135 + 10
+///   = 145`):
+///   We only need to check the **largest** start offset in `current_starts`
+///   (**200**). If `200 >= 145`, `A` connects; if even the rightmost offset
+///   were `< 145`, no smaller offset could work either. Computing the maximum
+///   once and checking each `A` with one comparison takes `O(N + M)` total.
+///
+/// * **Bounded gap** (e.g. `A [10-20] B`, so `B` must start in
+///   `(135 + 10)..=(135 + 20)`, i.e. `145..=155`):
+///   After sorting `current_starts` once (`[100, 150, 200]`), binary search
+///   (`partition_point`) jumps straight to the **first** offset `>= 145`,
+///   which is **150**:
+///   - Anything before `150` (`100`) is too close (`< 145`).
+///   - Anything after `150` (`200`) is even further away (`>= 150`).
+///
+///   So `150` is the only element we have to test against the upper bound
+///   `155`. Since `150 <= 155`, `A` connects (whereas if the first offset
+///   `>= 145` had been `200`, no offset could fall in `145..=155`). Sorting
+///   once and binary-searching once per `A` takes `O((N + M) log M)` total.
+///   When `current_starts` has a single element (all 2-piece chains and the
+///   first step from `tail_match`), we skip sorting and test it directly in
+///   `O(1)`.
+///
+/// # `chain_length` tracking and greedy vs. non-greedy chains
+///
+/// Every unconfirmed match starts with `chain_length == 0`. When a match in
+/// `S_{k-1-d}` (at distance `d` from the tail, with `current_chain_length == d`)
+/// connects to `S_{k-d}`, its `chain_length` is raised to `d + 1`.
+///
+/// * Non-greedy chains leave `chain_length` intact after verification. On a
+///   subsequent tail match, any previously used match already has
+///   `chain_length == d + 1 > d` and is skipped, keeping the shortest
+///   (earliest-ending) match for each head offset.
+/// * Greedy chains must allow later tail matches to re-traverse the chain
+///   and extend existing matches. Once the head is reached, `chain_length` is
+///   reset to `0` across all sub-patterns in the chain in a single pass at the
+///   end (rather than once per confirmed head).
+///
+/// # Timeouts
+///
+/// The scan deadline is checked at each level and periodically inside the
+/// per-match loops. If the deadline expires mid-verification, this function
+/// returns early; [`ScanContext::ac_search_loop`] checks the deadline again
+/// after the search loop so a partial update is never returned as `Ok`.
 fn verify_chain_of_matches(
     tracker: &mut MatchTracker,
     wasm_state: &mut WasmState,
@@ -1571,97 +1781,230 @@ fn verify_chain_of_matches(
     tail_sub_pattern_id: SubPatternId,
     tail_match: Match,
 ) {
-    let mut queue = VecDeque::new();
+    // Sub-pattern currently being stepped back from (starts at `S_{k-1}`).
+    let mut current_id = tail_sub_pattern_id;
 
-    queue.push_back((
-        tail_sub_pattern_id,
-        UnconfirmedMatch { range: tail_match.range.clone(), chain_length: 1 },
-    ));
+    // Start offsets of matches at `current_id` known to reach `tail_match`.
+    // Stack-allocated (`SmallVec`) so common chains with <= 8 matches per
+    // level avoid heap allocation altogether.
+    let mut current_starts: SmallVec<[usize; 8]> =
+        SmallVec::from_slice(&[tail_match.range.start]);
 
+    // Scratch buffer collecting the start offsets of matches at the previous
+    // level (`chained_to`) that connect to `current_starts`; swapped into
+    // `current_starts` at the end of each iteration.
+    let mut next_starts: SmallVec<[usize; 8]> = SmallVec::new();
+
+    // Distance in hops from `tail_sub_pattern_id` to `current_id`, starting at
+    // 1 for `S_{k-1}` itself. Matches at `chained_to` are eligible iff their
+    // `chain_length <= current_chain_length`, and are promoted to
+    // `current_chain_length + 1` once linked.
+    let mut current_chain_length = 1usize;
+
+    // Copy the deadline out of `tracker` so it can be checked while holding a
+    // mutable borrow on `tracker.unconfirmed_matches`.
+    let deadline = tracker.deadline;
+
+    // Set to `Some(S_{k-2})` when the tail is greedy, identifying the start of
+    // the chain whose `chain_length` values must be reset if a head is reached.
     let mut tail_chained_to: Option<SubPatternId> = None;
 
-    while let Some((id, current_match)) = queue.pop_front() {
-        match &tracker.compiled_rules.get_sub_pattern(id).1 {
-            SubPattern::LiteralChainHead { flags, .. }
-            | SubPattern::RegexpChainHead { flags, .. } => {
-                track_match(
-                    tracker,
-                    wasm_state,
-                    pattern_id,
-                    Match {
-                        base: tail_match.base,
-                        range: current_match.range.start..tail_match.range.end,
-                        xor_key: None,
-                    },
-                    flags.contains(SubPatternFlags::GreedyRegexp),
-                );
+    // Becomes `true` if at least one match in `S_0` completes the chain.
+    let mut head_reached = false;
 
-                let mut next_pattern_id = tail_chained_to;
+    loop {
+        if HEARTBEAT_COUNTER.load(Ordering::Relaxed) >= deadline {
+            return;
+        }
 
-                while let Some(id) = next_pattern_id {
-                    if let Some(unconfirmed_matches) =
-                        tracker.unconfirmed_matches.get_mut(&id)
-                    {
-                        unconfirmed_matches
-                            .iter_mut()
-                            .for_each(|m| m.chain_length = 0);
-                    }
-                    let (_, sub_pattern) =
-                        tracker.compiled_rules.get_sub_pattern(id);
-                    next_pattern_id = sub_pattern.chained_to();
-                }
-            }
+        // Look up the predecessor sub-pattern (`chained_to`) and allowed gap
+        // between `chained_to` and `current_id`.
+        let (chained_to, gap) = match &tracker
+            .compiled_rules
+            .get_sub_pattern(current_id)
+            .1
+        {
             SubPattern::LiteralChainTail {
                 chained_to, gap, flags, ..
             }
             | SubPattern::RegexpChainTail { chained_to, gap, flags, .. } => {
-                let unconfirmed_matches =
-                    match tracker.unconfirmed_matches.get_mut(chained_to) {
-                        Some(m) => m,
-                        None => continue,
-                    };
-
-                for m in unconfirmed_matches {
-                    // Compute the byte distance between the end of the previous
-                    // sub-pattern match (`m`) and the start of `current_match`.
-                    // Using `checked_sub` both ignores overlapping/later matches
-                    // (`current_match.range.start < m.range.end`) and avoids
-                    // `m.range.end + gap` overflowing `usize` on large jumps.
-                    if let Some(actual_gap) =
-                        current_match.range.start.checked_sub(m.range.end)
-                        && gap.contains(actual_gap)
-                        && m.chain_length <= current_match.chain_length
-                    {
-                        m.chain_length = current_match.chain_length + 1;
-                        queue.push_back((*chained_to, m.clone()))
-                    }
-                }
-
                 if flags.contains(SubPatternFlags::LastInChain)
                     && flags.contains(SubPatternFlags::GreedyRegexp)
                 {
                     tail_chained_to = Some(*chained_to);
                 }
+                (*chained_to, gap)
             }
             _ => unreachable!(),
         };
+
+        // Check whether `chained_to` is the head of the chain (`S_0`). If so,
+        // `head_replace_if_longer` holds `Some(greedy)` for `track_match`;
+        // otherwise `None` indicates an intermediate piece (`S_1 .. S_{k-2}`).
+        let (_, prev_sub_pattern) =
+            tracker.compiled_rules.get_sub_pattern(chained_to);
+
+        let head_replace_if_longer = match prev_sub_pattern {
+            SubPattern::LiteralChainHead { flags, .. }
+            | SubPattern::RegexpChainHead { flags, .. } => {
+                Some(flags.contains(SubPatternFlags::GreedyRegexp))
+            }
+            SubPattern::LiteralChainTail { .. }
+            | SubPattern::RegexpChainTail { .. } => None,
+            _ => unreachable!(),
+        };
+
+        let Some(unconfirmed_matches) =
+            tracker.unconfirmed_matches.get_mut(&chained_to)
+        else {
+            break;
+        };
+
+        // Prepare `current_starts` for fast per-match gap queries across this
+        // level:
+        // - Unbounded gaps only need the largest start offset in
+        //   `current_starts` (if `max_start` cannot satisfy `>= gap_min`, no
+        //   smaller start offset can either).
+        // - Bounded gaps with multiple candidate starts sort and deduplicate
+        //   `current_starts` once so each match can binary-search it.
+        let max_start = match gap {
+            ChainedPatternGap::Unbounded(_) => {
+                debug_assert!(!current_starts.is_empty());
+                current_starts.iter().copied().max().unwrap()
+            }
+            ChainedPatternGap::Bounded(_) => {
+                if current_starts.len() > 1 {
+                    current_starts.sort_unstable();
+                    current_starts.dedup();
+                }
+                0
+            }
+        };
+
+        next_starts.clear();
+
+        for (idx, m) in unconfirmed_matches.iter_mut().enumerate() {
+            // Poll the deadline every 1,024 entries so a huge unconfirmed
+            // match list cannot run past the timeout.
+            if (idx & 0x3ff) == 0
+                && HEARTBEAT_COUNTER.load(Ordering::Relaxed) >= deadline
+            {
+                return;
+            }
+
+            // Skip matches already linked to a chain of at least this depth
+            // (from an earlier tail in a non-greedy chain).
+            if m.chain_length > current_chain_length {
+                continue;
+            }
+
+            // Test whether `m` (ending at `m.range.end`) can connect to at
+            // least one start offset `s` in `current_starts` within `gap`.
+            // All arithmetic is overflow-safe and rejects `s < m.range.end`.
+            let matches_gap = match gap {
+                ChainedPatternGap::Unbounded(_) => max_start
+                    .checked_sub(m.range.end)
+                    .is_some_and(|d| gap.contains(d)),
+                // Single-start fast path (all 2-piece chains and the first hop
+                // from `tail_match`): check the sole offset directly.
+                ChainedPatternGap::Bounded(_) if current_starts.len() == 1 => {
+                    current_starts[0]
+                        .checked_sub(m.range.end)
+                        .is_some_and(|d| gap.contains(d))
+                }
+                ChainedPatternGap::Bounded(range) => {
+                    let gap_min = *range.start() as usize;
+                    let gap_max = *range.end() as usize;
+                    // Find the smallest `s` in sorted `current_starts` with
+                    // `s >= m.range.end + gap_min`. A valid `s` exists in
+                    // `[end + gap_min, end + gap_max]` iff that smallest `s`
+                    // satisfies `s - end <= gap_max` (which cannot underflow
+                    // because `s >= end + gap_min >= end`).
+                    m.range.end.checked_add(gap_min).is_some_and(|lo| {
+                        let pos = current_starts.partition_point(|&s| s < lo);
+                        current_starts
+                            .get(pos)
+                            .is_some_and(|&s| s - m.range.end <= gap_max)
+                    })
+                }
+            };
+
+            if matches_gap {
+                m.chain_length = current_chain_length + 1;
+                next_starts.push(m.range.start);
+            }
+        }
+
+        // If `chained_to` was the head (`S_0`), record a confirmed match for
+        // each matched head offset (collected in `next_starts` above so we
+        // don't borrow `tracker.unconfirmed_matches` while calling
+        // `track_match`) and stop walking.
+        if let Some(replace_if_longer) = head_replace_if_longer {
+            for (idx, start) in next_starts.iter().copied().enumerate() {
+                if (idx & 0x3ff) == 0 && tracker.deadline_reached() {
+                    return;
+                }
+                track_match(
+                    tracker,
+                    wasm_state,
+                    pattern_id,
+                    Match::new(start..tail_match.range.end),
+                    replace_if_longer,
+                );
+                head_reached = true;
+            }
+            break;
+        }
+
+        // No match at `chained_to` connected to `current_starts`, so no path
+        // can reach `S_0`.
+        if next_starts.is_empty() {
+            break;
+        }
+
+        // Advance one level closer to `S_0`, reusing the two buffers.
+        mem::swap(&mut current_starts, &mut next_starts);
+        current_id = chained_to;
+        current_chain_length += 1;
+    }
+
+    if !head_reached {
+        return;
+    }
+
+    // At least one match reached `S_0`. For greedy chains (`tail_chained_to` is
+    // `Some`), reset `chain_length` to 0 across every sub-pattern from
+    // `S_{k-2}` down to `S_0` so a later tail match can re-verify the chain
+    // and extend the recorded matches. Doing this once after the walk finishes
+    // is equivalent to resetting on every confirmed head—because `S_0` is only
+    // processed after all intermediate levels—but avoids O(N^2) resets.
+    let mut next_pattern_id = tail_chained_to;
+    while let Some(id) = next_pattern_id {
+        if let Some(unconfirmed_matches) =
+            tracker.unconfirmed_matches.get_mut(&id)
+        {
+            unconfirmed_matches.iter_mut().for_each(|m| m.chain_length = 0);
+        }
+        let (_, sub_pattern) = tracker.compiled_rules.get_sub_pattern(id);
+        next_pattern_id = sub_pattern.chained_to();
     }
 }
 
 /// When some `atom` belonging to a regexp is found at `match_start`, verify
 /// that the regexp actually matches.
 ///
-/// This function can produce multiple matches, `f` is called for every
-/// match found.
+/// This function can produce multiple matches; `f` is called for every
+/// match found until it returns [`ControlFlow::Break`].
 fn verify_regexp(
     vm: &mut VM,
     scanned_data: &[u8],
     match_start: usize,
     atom: &SubPatternAtom,
     flags: SubPatternFlags,
-    mut f: impl FnMut(Range<usize>),
+    mut f: impl FnMut(Range<usize>) -> ControlFlow<()>,
 ) {
     let mut fwd_match_len = None;
+    let (bck_data, fwd_data) = scanned_data.split_at(match_start);
 
     // If the atom has some forward code, that's the code that should execute
     // the VM for matching the portion that pattern that comes after the atom.
@@ -1669,76 +2012,35 @@ fn verify_regexp(
     // faster and less general FastVM, or for the slower but more general
     // PikeVM.
     if let Some(fwd_code) = atom.fwd_code() {
-        if flags.contains(SubPatternFlags::FastRegexp) {
-            vm.fast_vm.try_match(
-                fwd_code,
-                &scanned_data[match_start..],
-                flags.contains(SubPatternFlags::Wide),
-                |match_len| {
-                    fwd_match_len = Some(match_len);
-                    if flags.contains(SubPatternFlags::GreedyRegexp) {
-                        ControlFlow::Continue(())
-                    } else {
-                        ControlFlow::Break(())
-                    }
-                },
-            );
-        } else {
-            vm.pike_vm.try_match(
-                fwd_code,
-                &scanned_data[match_start..],
-                &scanned_data[..match_start],
-                flags.contains(SubPatternFlags::Wide),
-                |match_len| {
-                    fwd_match_len = Some(match_len);
-                    ControlFlow::Break(())
-                },
-            );
-        }
+        // Both PikeVM and FastVM respect path priority order (ordered
+        // alternation and greedy/non-greedy jumps), so returning
+        // `ControlFlow::Break(())` selects the winning match in both engines.
+        vm.try_match(fwd_code, fwd_data, bck_data, flags, |match_len| {
+            fwd_match_len = Some(match_len);
+            ControlFlow::Break(())
+        });
     } else {
         fwd_match_len = Some(atom.len());
     }
 
-    let fwd_match_len = match fwd_match_len {
-        Some(len) => len,
-        None => return,
+    let Some(fwd_match_len) = fwd_match_len else {
+        return;
     };
 
     if let Some(bck_code) = atom.bck_code() {
-        if flags.contains(SubPatternFlags::FastRegexp) {
-            vm.fast_vm.try_match(
-                bck_code,
-                &scanned_data[..match_start],
-                flags.contains(SubPatternFlags::Wide),
-                |bck_match_len| {
-                    let range = match_start - bck_match_len
-                        ..match_start + fwd_match_len;
-                    if verify_full_word(scanned_data, &range, flags, None) {
-                        f(range);
-                    }
-                    ControlFlow::Continue(())
-                },
-            );
-        } else {
-            vm.pike_vm.try_match(
-                bck_code,
-                &scanned_data[match_start..],
-                &scanned_data[..match_start],
-                flags.contains(SubPatternFlags::Wide),
-                |bck_match_len| {
-                    let range = match_start - bck_match_len
-                        ..match_start + fwd_match_len;
-                    if verify_full_word(scanned_data, &range, flags, None) {
-                        f(range);
-                    }
-                    ControlFlow::Continue(())
-                },
-            );
-        }
+        vm.try_match(bck_code, fwd_data, bck_data, flags, |bck_match_len| {
+            let range =
+                match_start - bck_match_len..match_start + fwd_match_len;
+            if verify_full_word(scanned_data, &range, flags, None) {
+                f(range)
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
     } else {
         let range = match_start..match_start + fwd_match_len;
         if verify_full_word(scanned_data, &range, flags, None) {
-            f(range);
+            let _ = f(range);
         }
     }
 }
@@ -1909,6 +2211,16 @@ fn verify_base64(
         match_len *= 2;
     }
 
+    let match_end = match_start.checked_add(match_len)?;
+
+    // The match must lie completely within the scanned data. In wide mode
+    // the data may end right after the last base64 character, before the
+    // zero byte that completes it. In such cases there's no match because
+    // of the missing zero byte.
+    if match_end > scanned_data.len() {
+        return None;
+    }
+
     // decode_range is the range within the scanned data that we are going
     // to decode as base64. It starts at match_start - decode_start_delta,
     // but if match_start < decode_start_delta this is not a real match.
@@ -1968,7 +2280,7 @@ fn verify_base64(
     let decoded_pattern = decoded.get(padding..padding + pattern.len())?;
 
     if pattern.eq(decoded_pattern) {
-        Some(match_start..match_start + match_len)
+        Some(match_start..match_end)
     } else {
         None
     }
@@ -2079,22 +2391,16 @@ fn track_match(
     match_: Match,
     replace_if_longer: bool,
 ) {
-    let wasm_store = wasm_state.store_mut();
-    let mem = wasm_state.main_memory.unwrap().data_mut(wasm_store);
-    let num_rules = tracker.compiled_rules.num_rules();
-    let num_patterns = tracker.compiled_rules.num_patterns();
-
-    let base = MATCHING_RULES_BITMAP_BASE as usize + num_rules.div_ceil(8);
-    let bits = BitSlice::<u8, Lsb0>::from_slice_mut(
-        &mut mem[base..base + num_patterns.div_ceil(8)],
-    );
-
-    bits.set(pattern_id.into(), true);
+    wasm_state.patterns_bitmap_mut().set(pattern_id.into(), true);
 
     let mut disable_pattern = false;
+    let match_range = match_.range.clone();
 
     match tracker.pattern_matches.add(pattern_id, match_, replace_if_longer) {
         AddResult::Inserted(current_matches) => {
+            if let Some(block_matches) = &mut tracker.block_matches {
+                block_matches.push(match_range);
+            }
             #[cfg(feature = "logging")]
             if current_matches % 100_000 == 0 {
                 let (rule, pattern) = tracker
@@ -2136,7 +2442,12 @@ fn track_match(
         AddResult::MaxMatchesReached => {
             disable_pattern = true;
         }
-        AddResult::Updated => {}
+        AddResult::Updated { extended } => {
+            if extended && let Some(block_matches) = &mut tracker.block_matches
+            {
+                block_matches.push(match_range);
+            }
+        }
     }
 
     if disable_pattern {
@@ -2144,27 +2455,64 @@ fn track_match(
     }
 }
 
-/// Returns true if `match_start` falls within the allowed `gap` after the end
-/// of at least one unconfirmed match for `chained_to`.
+/// Returns true if a sub-pattern starting at `match_start` can be chained to
+/// a previous match of `chained_to` within the allowed `gap`.
+#[inline]
 fn within_valid_distance(
     tracker: &MatchTracker,
     chained_to: SubPatternId,
     match_start: usize,
     gap: &ChainedPatternGap,
 ) -> bool {
-    if let Some(unconfirmed_matches) =
-        tracker.unconfirmed_matches.get(&chained_to)
-    {
-        for m in unconfirmed_matches {
-            if let Some(actual_gap) = match_start.checked_sub(m.range.end)
-                && gap.contains(actual_gap)
-            {
-                return true;
-            }
-        }
-    }
+    within_valid_distance_range(
+        tracker,
+        chained_to,
+        match_start..=match_start,
+        gap,
+    )
+}
 
-    false
+/// Returns true if a sub-pattern starting anywhere in `match_start_range` can
+/// be chained to a previous match of `chained_to` within the allowed `gap`.
+///
+/// Patterns containing large gaps (e.g., `/foo.{300,400}bar/` or
+/// `{ 01 02 [300-400] 03 04 }`) are split into chained sub-patterns (`S1` ->
+/// `S2`) separated by `gap`. A match of `S2` starting at offset `s` can chain
+/// to a previous unconfirmed match `m` of `S1` only if `s` comes at or after
+/// `m.range.end` and the byte distance `s - m.range.end` satisfies `gap`:
+///
+/// Why a range of start offsets instead of a single offset?
+///
+/// * When `S2` is a literal ([`SubPattern::LiteralChainTail`]) or an
+///   already-verified match, `s` is known exactly, so [`within_valid_distance`]
+///   passes `s..=s`.
+/// * When `S2` is a regexp ([`SubPattern::RegexpChainTail`]) and an atom from
+///   the middle or end of `S2` is found at `atom_pos`, the exact start offset
+///   `s` of `S2` is not known until the regexp VM runs `bck_code` backwards
+///   from `atom_pos`. However, `s` is guaranteed to lie within
+///   `min_start..=max_start` (bounded by `atom_pos` on the right and by the
+///   VM's backward scan limit on the left).
+///
+/// Passing `min_start..=max_start` acts as a fast pre-filter before invoking
+/// the regexp VM:
+///
+/// * If this function returns `false`, **no** match verified from `atom_pos`
+///   can possibly chain to any prior match of `chained_to`, so VM execution
+///   can be skipped safely.
+/// * If this function returns `true` for a non-singleton `match_start_range`,
+///   a valid chain is *possible* but not yet guaranteed; once the VM finds the
+///   actual `match_.range.start`, [`within_valid_distance`] verifies the exact
+///   gap.
+#[inline]
+fn within_valid_distance_range(
+    tracker: &MatchTracker,
+    chained_to: SubPatternId,
+    match_start_range: RangeInclusive<usize>,
+    gap: &ChainedPatternGap,
+) -> bool {
+    tracker.unconfirmed_matches.get(&chained_to).is_some_and(|matches| {
+        matches.has_match_within_gap(match_start_range, gap)
+    })
 }
 
 fn custom_base64_engine(
@@ -2192,6 +2540,50 @@ fn custom_base64_engine(
 pub(crate) struct VM<'r> {
     pike_vm: PikeVM<'r>,
     fast_vm: FastVM<'r>,
+}
+
+impl<'r> VM<'r> {
+    /// Creates a new [`VM`] bound to the compiled regexp bytecode `code`.
+    fn new(code: &'r [u8]) -> Self {
+        Self { pike_vm: PikeVM::new(code), fast_vm: FastVM::new(code) }
+    }
+
+    /// Executes `code` against `fwd_data` / `bck_data`, dispatching to
+    /// [`FastVM`] when [`SubPatternFlags::FastRegexp`] is set or [`PikeVM`]
+    /// otherwise.
+    #[inline(always)]
+    fn try_match<C: CodeLoc>(
+        &mut self,
+        code: C,
+        fwd_data: &[u8],
+        bck_data: &[u8],
+        flags: SubPatternFlags,
+        f: impl FnMut(usize) -> ControlFlow<()>,
+    ) {
+        let wide = flags.contains(SubPatternFlags::Wide);
+        if flags.contains(SubPatternFlags::FastRegexp) {
+            let greedy = flags.contains(SubPatternFlags::GreedyRegexp);
+            let input = if code.backwards() { bck_data } else { fwd_data };
+            self.fast_vm.try_match(code, input, wide, greedy, f);
+        } else {
+            self.pike_vm.try_match(code, fwd_data, bck_data, wide, f);
+        }
+    }
+
+    /// Returns the maximum number of haystack bytes the selected VM may scan
+    /// backwards from an atom.
+    #[inline]
+    fn max_bck_scan_bytes(&self, flags: SubPatternFlags) -> usize {
+        if flags.contains(SubPatternFlags::FastRegexp) {
+            self.fast_vm.get_scan_limit() as usize
+        } else if flags.contains(SubPatternFlags::Wide) {
+            // `PikeVM::scan_limit` counts 2-byte wide characters rather than
+            // raw bytes when `Wide` is set.
+            (self.pike_vm.get_scan_limit() as usize) * 2
+        } else {
+            self.pike_vm.get_scan_limit() as usize
+        }
+    }
 }
 
 /// A runtime object is a struct, array, map or string used during the
@@ -2259,167 +2651,223 @@ impl From<i64> for RuntimeObjectHandle {
     }
 }
 
-pub fn create_wasm_store_and_ctx<'r>(
-    rules: &'r Rules,
-) -> Pin<Box<Store<ScanContext<'static, 'static>>>> {
-    crate::init_logger();
+/// Owns a heap-pinned WASM [`Store`] and its embedded [`ScanContext`], tying
+/// their lifetime to `'r` (the lifetime of the compiled [`Rules`] and any
+/// `console_log` callback stored in the context).
+///
+/// [`Store`] requires a `'static` state type, so [`ScanContext<'r, '_>`] has
+/// its lifetimes erased to `'static` on construction and restored when
+/// borrowed via [`Self::get`] and [`Self::get_mut`]. Keeping both
+/// transmutations inside this type ensures `'r` can never be separated from
+/// the underlying store and borrows cannot outlive `&self` / `&mut self`.
+///
+/// `_ctx` uses `PhantomData<ScanContext<'r, 'static>>` (rather than
+/// `PhantomData<&'r Rules>`) so the drop checker knows that dropping
+/// [`PinnedScanContext`] drops a [`ScanContext<'r, '_>`] — including any
+/// `console_log` callback whose destructor may access data borrowed for `'r`.
+pub(crate) struct PinnedScanContext<'r> {
+    store: Pin<Box<Store<ScanContext<'static, 'static>>>>,
+    _ctx: PhantomData<ScanContext<'r, 'static>>,
+}
 
-    let num_rules = rules.num_rules() as u32;
-    let num_patterns = rules.num_patterns() as u32;
+impl<'r> PinnedScanContext<'r> {
+    /// Creates a new [`PinnedScanContext`] initialized for `rules`.
+    pub(crate) fn new(rules: &'r Rules) -> Self {
+        crate::init_logger();
 
-    let ctx = ScanContext {
-        runtime_objects: IndexMap::new(),
-        compiled_rules: rules,
-        console_log: None,
-        current_struct: None,
-        scan_timeout: None,
-        match_context_size: 0,
-        scan_state: ScanState::Idle,
-        root_struct: rules.globals().make_root(),
-        matching_rules: Vec::new(),
-        matching_rules_per_ns: IndexMap::new(),
-        num_matching_private_rules: 0,
-        num_non_matching_private_rules: 0,
-        wasm: WasmState {
-            module: MaybeUninit::uninit(),
-            main_memory: None,
-            main_func: None,
-            filesize: None,
-            pattern_search_done: None,
-            store: NonNull::dangling(),
-        },
-        module_outputs: FxHashMap::default(),
-        user_provided_module_outputs: FxHashMap::default(),
-        tracker: MatchTracker {
-            pattern_matches: PatternMatches::new(),
-            unconfirmed_matches: FxHashMap::default(),
-            disabled_patterns: BitVec::repeat(false, num_patterns as usize),
+        let num_rules = rules.num_rules() as u32;
+        let num_patterns = rules.num_patterns() as u32;
+
+        let ctx = ScanContext {
+            runtime_objects: FxHashMap::default(),
             compiled_rules: rules,
-            fast_scan: false,
-        },
-        deadline: 0,
-        regex_cache: RefCell::new(FxHashMap::default()),
-        regex_set_cache: RefCell::new(FxHashMap::default()),
-        vm: VM {
-            pike_vm: PikeVM::new(rules.re_code()),
-            fast_vm: FastVM::new(rules.re_code()),
-        },
-        custom_base64_engine_cache: Vec::new(),
-        #[cfg(feature = "rules-profiling")]
-        time_spent_in_pattern: FxHashMap::default(),
-        #[cfg(feature = "rules-profiling")]
-        time_spent_in_rule: vec![0; num_rules as usize],
-        #[cfg(feature = "rules-profiling")]
-        rule_execution_start_time: 0,
-        #[cfg(feature = "rules-profiling")]
-        last_executed_rule: None,
-        #[cfg(feature = "rules-profiling")]
-        time_spent_in_rule_baseline: vec![0; num_rules as usize],
-        #[cfg(feature = "rules-profiling")]
-        time_spent_in_pattern_baseline: FxHashMap::default(),
-        #[cfg(feature = "rules-profiling")]
-        top_offenders_per_rule: (0..num_rules as usize)
-            .map(|_| BoundedTopK::new(10))
-            .collect(),
-        #[cfg(feature = "rules-profiling")]
-        top_files: BoundedTopK::new(10),
-        #[cfg(feature = "rules-profiling")]
-        current_label: None,
-        #[cfg(any(feature = "rules-profiling", feature = "logging"))]
-        clock: quanta::Clock::new(),
-    };
+            console_log: None,
+            current_struct: None,
+            scan_timeout: None,
+            match_context_size: 0,
+            scan_state: ScanState::Idle,
+            root_struct: rules.globals().make_root(),
+            matching_rules: Vec::new(),
+            matching_rules_per_ns: IndexMap::new(),
+            num_matching_private_rules: 0,
+            wasm: WasmState {
+                module: None,
+                main_memory: None,
+                main_func: None,
+                filesize: None,
+                pattern_search_done: None,
+                store: NonNull::dangling(),
+                num_rules,
+                num_patterns,
+            },
+            module_outputs: FxHashMap::default(),
+            user_provided_module_outputs: FxHashMap::default(),
+            module_state: RefCell::new(ModuleState::default()),
+            tracker: MatchTracker {
+                pattern_matches: PatternMatches::new(),
+                unconfirmed_matches: FxHashMap::default(),
+                disabled_patterns: BitVec::repeat(
+                    false,
+                    num_patterns as usize,
+                ),
+                block_matches: None,
+                compiled_rules: rules,
+                fast_scan: false,
+                deadline: 0,
+            },
+            vm: VM::new(rules.re_code()),
+            custom_base64_engine_cache: Vec::new(),
+            #[cfg(feature = "rules-profiling")]
+            time_spent_in_pattern: FxHashMap::default(),
+            #[cfg(feature = "rules-profiling")]
+            time_spent_in_rule: vec![0; num_rules as usize],
+            #[cfg(feature = "rules-profiling")]
+            rule_execution_start_time: 0,
+            #[cfg(feature = "rules-profiling")]
+            last_executed_rule: None,
+            #[cfg(feature = "rules-profiling")]
+            time_spent_in_rule_baseline: vec![0; num_rules as usize],
+            #[cfg(feature = "rules-profiling")]
+            time_spent_in_pattern_baseline: FxHashMap::default(),
+            #[cfg(feature = "rules-profiling")]
+            top_offenders_per_rule: (0..num_rules as usize)
+                .map(|_| BoundedTopK::new(10))
+                .collect(),
+            #[cfg(feature = "rules-profiling")]
+            top_files: BoundedTopK::new(10),
+            #[cfg(feature = "rules-profiling")]
+            current_label: None,
+            #[cfg(any(feature = "rules-profiling", feature = "logging"))]
+            clock: quanta::Clock::new(),
+        };
 
-    // The ScanContext structure belongs to the WASM store, but at the same
-    // time the context must have a reference to the store because it is
-    // required for accessing the WASM memory from code that only has a
-    // reference to ScanContext. This kind of circular data structures are
-    // not natural to Rust, and they can be achieved either by using unsafe
-    // pointers, or by using Rc::Weak. In this case we are storing a pointer
-    // to the store in ScanContext. The store is put into a pinned box in order
-    // to make sure that it doesn't move from its original memory address and
-    // the pointer remains valid.
-    //
-    // Also, the `Store` type requires a type T that is static, therefore
-    // we are forced to transmute the ScanContext<'r> into ScanContext<'static>.
-    // This is safe to do because the Store only lives for the time that
-    // the scanner lives, and 'r is the lifetime for the rules passed to
-    // the scanner, which are guaranteed to outlive the scanner.
-    let mut wasm_store = Box::pin(Store::new(wasm::get_engine(), unsafe {
-        transmute::<ScanContext<'r, '_>, ScanContext<'static, 'static>>(ctx)
-    }));
+        // The ScanContext structure belongs to the WASM store, but at the same
+        // time the context must have a reference to the store because it is
+        // required for accessing the WASM memory from code that only has a
+        // reference to ScanContext. This kind of circular data structures are
+        // not natural to Rust, and they can be achieved either by using unsafe
+        // pointers, or by using Rc::Weak. In this case we are storing a pointer
+        // to the store in ScanContext. The store is put into a pinned box in order
+        // to make sure that it doesn't move from its original memory address and
+        // the pointer remains valid.
+        //
+        // Also, the `Store` type requires a type T that is static, therefore
+        // we are forced to transmute the ScanContext<'r> into ScanContext<'static>.
+        // This is safe to do because the Store only lives for the time that
+        // the scanner lives, and `_ctx: PhantomData<ScanContext<'r, 'static>>`
+        // tells the drop checker that dropping `PinnedScanContext<'r>` drops
+        // a `ScanContext<'r, '_>` — ensuring `'r` (both the rules and anything
+        // borrowed by a `console_log` callback) strictly outlives the scanner.
+        let mut wasm_store = Box::pin(Store::new(
+            wasm::get_engine(),
+            unsafe {
+                transmute::<ScanContext<'r, '_>, ScanContext<'static, 'static>>(
+                    ctx,
+                )
+            },
+        ));
 
-    // Initialize the ScanContext.wasm.store pointer that was initially
-    // dangling.
-    wasm_store.data_mut().wasm.store =
-        NonNull::from(wasm_store.as_ref().deref());
+        // Initialize the ScanContext.wasm.store pointer that was initially
+        // dangling.
+        wasm_store.data_mut().wasm.store =
+            NonNull::from(wasm_store.as_ref().deref());
 
-    // Instantiate the module. This takes the wasm code provided by the
-    // `wasm_mod` function and links its imported functions with the
-    // implementations that YARA provides.
-    let wasm_instance = wasm::get_linker()
-        .instantiate(wasm_store.as_context_mut(), rules.wasm_mod())
-        .unwrap();
-
-    // Compute the base offset for the bitmap that contains matching
-    // information for patterns. This bitmap has 1 bit per pattern, the
-    // N-th bit is set if pattern with PatternId = N matched. The bitmap
-    // starts right after the bitmap that contains matching information
-    // for rules.
-    let matching_patterns_bitmap_base =
-        MATCHING_RULES_BITMAP_BASE as u32 + num_rules.div_ceil(8);
-
-    // Compute the required memory size in 64KB pages.
-    let mem_size = u32::div_ceil(
-        matching_patterns_bitmap_base + num_patterns.div_ceil(8),
-        65536,
-    );
-
-    // The main memory and the global variables are defined and exported by
-    // the module itself, see `WasmModuleBuilder::new`.
-    let main_memory = wasm_instance
-        .get_memory(wasm_store.as_context_mut(), "main_memory")
-        .unwrap();
-
-    if mem_size > 1 {
-        main_memory
-            .grow(wasm_store.as_context_mut(), (mem_size - 1) as u64)
+        // Instantiate the module. This takes the wasm code provided by the
+        // `wasm_mod` function and links its imported functions with the
+        // implementations that YARA provides.
+        let wasm_instance = wasm::get_linker()
+            .instantiate(wasm_store.as_context_mut(), rules.wasm_mod())
             .unwrap();
+
+        // Compute the base offset for the bitmap that contains matching
+        // information for patterns. This bitmap has 1 bit per pattern, the
+        // N-th bit is set if pattern with PatternId = N matched. The bitmap
+        // starts right after the bitmap that contains matching information
+        // for rules.
+        let matching_patterns_bitmap_base =
+            MATCHING_RULES_BITMAP_BASE as u32 + num_rules.div_ceil(8);
+
+        // Compute the required memory size in 64KB pages.
+        let mem_size = u32::div_ceil(
+            matching_patterns_bitmap_base + num_patterns.div_ceil(8),
+            65536,
+        );
+
+        // The main memory and the global variables are defined and exported by
+        // the module itself, see `WasmModuleBuilder::new`.
+        let main_memory = wasm_instance
+            .get_memory(wasm_store.as_context_mut(), "main_memory")
+            .unwrap();
+
+        if mem_size > 1 {
+            main_memory
+                .grow(wasm_store.as_context_mut(), (mem_size - 1) as u64)
+                .unwrap();
+        }
+
+        wasm_instance
+            .get_global(
+                wasm_store.as_context_mut(),
+                "matching_patterns_bitmap_base",
+            )
+            .unwrap()
+            .set(
+                wasm_store.as_context_mut(),
+                Val::I32(matching_patterns_bitmap_base as i32),
+            )
+            .unwrap();
+
+        let filesize = wasm_instance
+            .get_global(wasm_store.as_context_mut(), "filesize")
+            .unwrap();
+
+        let pattern_search_done = wasm_instance
+            .get_global(wasm_store.as_context_mut(), "pattern_search_done")
+            .unwrap();
+
+        // Obtain a reference to the "main" function exported by the module.
+        let main_fn = wasm_instance
+            .get_typed_func::<(), i32>(wasm_store.as_context_mut(), "main")
+            .unwrap();
+
+        let ctx = wasm_store.data_mut();
+
+        ctx.wasm.module = Some(wasm_instance);
+        ctx.wasm.main_memory = Some(main_memory);
+        ctx.wasm.main_func = Some(main_fn);
+        ctx.wasm.filesize = Some(filesize);
+        ctx.wasm.pattern_search_done = Some(pattern_search_done);
+
+        Self { store: wasm_store, _ctx: PhantomData }
     }
 
-    wasm_instance
-        .get_global(
-            wasm_store.as_context_mut(),
-            "matching_patterns_bitmap_base",
-        )
-        .unwrap()
-        .set(
-            wasm_store.as_context_mut(),
-            Val::I32(matching_patterns_bitmap_base as i32),
-        )
-        .unwrap();
+    /// Returns a reference to the underlying [`ScanContext`].
+    #[cfg(feature = "rules-profiling")]
+    #[inline]
+    pub(crate) fn get<'d>(&'d self) -> &'d ScanContext<'r, 'd> {
+        // SAFETY: `self._ctx` guarantees `'r` strictly outlives `self`, and
+        // both the reference lifetime and scanned-data lifetime `'d` are
+        // bounded by `&'d self`.
+        unsafe {
+            transmute::<&ScanContext<'static, 'static>, &ScanContext<'r, 'd>>(
+                self.store.data(),
+            )
+        }
+    }
 
-    let filesize = wasm_instance
-        .get_global(wasm_store.as_context_mut(), "filesize")
-        .unwrap();
-
-    let pattern_search_done = wasm_instance
-        .get_global(wasm_store.as_context_mut(), "pattern_search_done")
-        .unwrap();
-
-    // Obtain a reference to the "main" function exported by the module.
-    let main_fn = wasm_instance
-        .get_typed_func::<(), i32>(wasm_store.as_context_mut(), "main")
-        .unwrap();
-
-    let ctx = wasm_store.data_mut();
-
-    ctx.wasm.module = MaybeUninit::new(wasm_instance);
-    ctx.wasm.main_memory = Some(main_memory);
-    ctx.wasm.main_func = Some(main_fn);
-    ctx.wasm.filesize = Some(filesize);
-    ctx.wasm.pattern_search_done = Some(pattern_search_done);
-
-    wasm_store
+    /// Returns a mutable reference to the underlying [`ScanContext`].
+    #[inline]
+    pub(crate) fn get_mut<'d>(&'d mut self) -> &'d mut ScanContext<'r, 'd> {
+        // SAFETY: `self._ctx` guarantees `'r` strictly outlives `self`, and
+        // both the exclusive borrow and scanned-data lifetime `'a` are bounded
+        // by `&'d mut self`, preventing aliasing borrows.
+        unsafe {
+            transmute::<
+                &mut ScanContext<'static, 'static>,
+                &mut ScanContext<'r, 'd>,
+            >(self.store.data_mut())
+        }
+    }
 }
 
 #[cfg(test)]

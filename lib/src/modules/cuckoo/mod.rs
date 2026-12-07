@@ -1,4 +1,4 @@
-use crate::compiler::RegexId;
+use crate::compiler::RegExpId;
 use crate::mods::prelude::*;
 use crate::modules::protos::cuckoo::*;
 
@@ -6,29 +6,26 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
-use std::rc::Rc;
-thread_local! {
-    static LOCAL_DATA: RefCell<Option<Rc<schema::CuckooJson>>> = const { RefCell::new(None) };
+use std::sync::Arc;
+
+/// Parsed Cuckoo report associated with the current scan.
+#[derive(Default)]
+struct LocalData(Option<Arc<schema::CuckooJson>>);
+
+fn get_local(ctx: &ScanContext) -> Option<Arc<schema::CuckooJson>> {
+    ctx.module_state::<LocalData>().0.clone()
 }
 
-fn get_local() -> Option<Rc<schema::CuckooJson>> {
-    LOCAL_DATA.with(|data| data.borrow().clone())
-}
-
-fn set_local(value: schema::CuckooJson) {
-    LOCAL_DATA.with(|data| {
-        *data.borrow_mut() = Some(Rc::new(value));
-    });
+fn set_local(ctx: &mut ModuleContext, value: schema::CuckooJson) {
+    ctx.module_state::<LocalData>().0 = Some(Arc::new(value));
 }
 
 fn main(
-    _ctx: &mut ModuleContext,
+    ctx: &mut ModuleContext,
     _data: &[u8],
 ) -> Result<Cuckoo, ModuleError> {
-    let meta = match _ctx.get_module_metadata("cuckoo") {
+    let meta = match ctx.get_module_metadata("cuckoo") {
         None | Some([]) => {
-            set_local(schema::CuckooJson::default());
             return Ok(Cuckoo::new());
         }
         Some(meta) => meta,
@@ -36,10 +33,9 @@ fn main(
 
     match serde_json::from_slice::<schema::CuckooJson>(meta) {
         Ok(parsed) => {
-            set_local(parsed);
+            set_local(ctx, parsed);
         }
         Err(e) => {
-            set_local(schema::CuckooJson::default());
             return Err(ModuleError::MetadataError { err: e.to_string() });
         }
     };
@@ -50,8 +46,8 @@ fn main(
 /// Returns true if the Cuckoo report contains a DNS lookup where the domain
 /// matches the given regular expression.
 #[module_export(name = "network.dns_lookup")]
-fn network_dns_lookup_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
-    get_local()
+fn network_dns_lookup_r(ctx: &ScanContext, regexp_id: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.domains.as_ref())
@@ -69,8 +65,8 @@ fn network_dns_lookup_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
 /// Returns true if the Cuckoo report contains an HTTP request (either, GET,
 /// or any other method) to some URI that matches the given regular expression.
 #[module_export(name = "network.http_request")]
-fn network_http_request_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
-    get_local()
+fn network_http_request_r(ctx: &ScanContext, regexp_id: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.http.as_ref())
@@ -88,8 +84,8 @@ fn network_http_request_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
 /// Returns true if the Cuckoo report contains an HTTP GET request to some URI
 /// that matches the given regular expression.
 #[module_export(name = "network.http_get")]
-fn network_http_get_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
-    get_local()
+fn network_http_get_r(ctx: &ScanContext, regexp_id: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.http.as_ref())
@@ -110,8 +106,8 @@ fn network_http_get_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
 /// Returns true if the Cuckoo report contains an HTTP POST request to some URI
 /// that matches the given regular expression.
 #[module_export(name = "network.http_post")]
-fn network_http_post_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
-    get_local()
+fn network_http_post_r(ctx: &ScanContext, regexp_id: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.http.as_ref())
@@ -132,8 +128,8 @@ fn network_http_post_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
 /// Returns true if the Cuckoo report contains an HTTP where the User-Agent
 /// header matches the given regular expression.
 #[module_export(name = "network.http_user_agent")]
-fn network_http_user_agent_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
-    get_local()
+fn network_http_user_agent_r(ctx: &ScanContext, regexp_id: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.http.as_ref())
@@ -152,8 +148,8 @@ fn network_http_user_agent_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
 /// destination `port` where the destination domain matches the given regular
 /// expression
 #[module_export(name = "network.tcp")]
-fn network_tcp_ri(ctx: &ScanContext, dst_re: RegexId, port: i64) -> i64 {
-    get_local()
+fn network_tcp_ri(ctx: &ScanContext, dst_re: RegExpId, port: i64) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.tcp.as_ref())
@@ -178,8 +174,8 @@ fn network_tcp_ri(ctx: &ScanContext, dst_re: RegexId, port: i64) -> i64 {
 /// destination `port` where the destination domain matches the given regular
 /// expression
 #[module_export(name = "network.udp")]
-fn network_udp_ri(ctx: &ScanContext, dst_re: RegexId, port: i64) -> i64 {
-    get_local()
+fn network_udp_ri(ctx: &ScanContext, dst_re: RegExpId, port: i64) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.udp.as_ref())
@@ -201,8 +197,8 @@ fn network_udp_ri(ctx: &ScanContext, dst_re: RegexId, port: i64) -> i64 {
 /// Returns true if the Cuckoo report contains an HTTP request where the Host
 /// header matches the given regular expression.
 #[module_export(name = "network.host")]
-fn network_host_r(ctx: &ScanContext, re: RegexId) -> i64 {
-    get_local()
+fn network_host_r(ctx: &ScanContext, re: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.network.as_ref())
         .and_then(|network| network.hosts.as_ref())
@@ -218,8 +214,8 @@ fn network_host_r(ctx: &ScanContext, re: RegexId) -> i64 {
 /// Returns true if the Cuckoo contains some mutex operation where the name
 /// of the mutex matches the given regular expression.
 #[module_export(name = "sync.mutex")]
-fn sync_mutex_r(ctx: &ScanContext, mutex_re: RegexId) -> i64 {
-    get_local()
+fn sync_mutex_r(ctx: &ScanContext, mutex_re: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.behavior.as_ref())
         .and_then(|behavior| behavior.summary.as_ref())
@@ -237,8 +233,8 @@ fn sync_mutex_r(ctx: &ScanContext, mutex_re: RegexId) -> i64 {
 /// Returns true if the Cuckoo contains some file access operation where the
 /// file path matches the given regular expression.
 #[module_export(name = "filesystem.file_access")]
-fn filesystem_file_access_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
-    get_local()
+fn filesystem_file_access_r(ctx: &ScanContext, regexp_id: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.behavior.as_ref())
         .and_then(|behavior| behavior.summary.as_ref())
@@ -256,8 +252,8 @@ fn filesystem_file_access_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
 /// Returns true if the Cuckoo contains some registry access operation where
 /// the registry key matches the given regular expression.
 #[module_export(name = "registry.key_access")]
-fn registry_key_access_r(ctx: &ScanContext, regexp_id: RegexId) -> i64 {
-    get_local()
+fn registry_key_access_r(ctx: &ScanContext, regexp_id: RegExpId) -> i64 {
+    get_local(ctx)
         .as_ref()
         .and_then(|local| local.behavior.as_ref())
         .and_then(|behavior| behavior.summary.as_ref())

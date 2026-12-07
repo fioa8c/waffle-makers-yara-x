@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::num::NonZeroU32;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 #[cfg(feature = "logging")]
 use std::time::Instant;
@@ -34,18 +34,18 @@ use crate::compiler::emit::{EmitContext, emit_rule_condition};
 use crate::compiler::errors::{
     CompileError, ConditionTooLarge, ConflictingRuleIdentifier, CustomError,
     DuplicateRule, DuplicateTag, EmitWasmError, InvalidRegexp, InvalidUTF8,
-    UnknownModule, UnusedPattern,
+    TooManyAtoms, UnknownModule, UnusedPattern,
 };
 use crate::compiler::report::ReportBuilder;
 use crate::compiler::{CompileContext, VarStack};
 use crate::re::hir::{ChainedPattern, ChainedPatternGap};
 use crate::string_pool::{BStringPool, StringPool};
 use crate::symbols::{StackedSymbolTable, Symbol, SymbolLookup, SymbolTable};
-use crate::types::{Func, Struct, TypeValue};
+use crate::types::{Struct, TypeValue};
 use crate::utils::cast;
 use crate::variables::{Variable, VariableError, is_valid_identifier};
 use crate::wasm::builder::WasmModuleBuilder;
-use crate::wasm::{WasmSymbols, wasm_exports};
+use crate::wasm::{WasmExport, WasmSymbols};
 use crate::{re, wasm};
 
 pub(crate) use crate::compiler::atoms::*;
@@ -370,7 +370,7 @@ pub struct Compiler<'a> {
 
     /// Similar to `ident_pool` but for regular expressions found in rule
     /// conditions.
-    regex_pool: StringPool<RegexId>,
+    regex_pool: StringPool<RegExpId>,
 
     /// Similar to `ident_pool` but for string literals found in the source
     /// code. As literal strings in YARA can contain arbitrary bytes, a pool
@@ -431,6 +431,9 @@ pub struct Compiler<'a> {
     /// sub-pattern it belongs to.
     atoms: Vec<SubPatternAtom>,
 
+    /// Maximum number of atoms allowed across all rules added to this compiler.
+    max_atoms: usize,
+
     /// A vector that contains the code for all regexp patterns (this includes
     /// hex patterns which are just a special case of regexp). The code for
     /// each regexp is appended to the vector, during the compilation process
@@ -487,7 +490,7 @@ pub struct Compiler<'a> {
     linters: Vec<Box<dyn linters::Linter + 'a>>,
 
     /// Grouped RegexSets constructed during IR creation for or-expressions.
-    regex_sets: FxHashMap<RegexSetId, Vec<RegexId>>,
+    regex_sets: FxHashMap<RegExpSetId, Vec<RegExpId>>,
 
     /// Grouped LiteralSets constructed during IR creation for or-expressions.
     literal_sets: FxHashMap<LiteralSetId, Vec<LiteralId>>,
@@ -508,14 +511,10 @@ impl<'a> Compiler<'a> {
         let global_symbols = symbol_table.push_new();
 
         // Add symbols for built-in functions like uint8, uint16, etc.
-        for export in wasm_exports()
-            // Get only the public exports not belonging to a YARA module.
-            .filter(|e| e.public && e.builtin())
-        {
-            let func = Rc::new(Func::from(export.mangled_name));
-            let symbol = Symbol::Func(func);
-
-            global_symbols.borrow_mut().insert(export.name, symbol);
+        for (name, func) in WasmExport::get_functions(|e| e.builtin()) {
+            global_symbols
+                .borrow_mut()
+                .insert(name, Symbol::Func(Rc::new(func)));
         }
 
         // Create the default namespace. Rule identifiers will be added to this
@@ -576,6 +575,7 @@ impl<'a> Compiler<'a> {
             sub_patterns: Vec::new(),
             anchored_sub_patterns: Vec::new(),
             atoms: Vec::new(),
+            max_atoms: MAX_ATOMS,
             re_code: Vec::new(),
             imported_modules: Vec::new(),
             ignored_modules: FxHashSet::default(),
@@ -596,6 +596,12 @@ impl<'a> Compiler<'a> {
             literal_sets: FxHashMap::default(),
             rule_constraints: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_atoms(&mut self, max: usize) -> &mut Self {
+        self.max_atoms = max;
+        self
     }
 
     /// Adds a directory to the list of directories where the compiler should
@@ -863,11 +869,8 @@ impl<'a> Compiler<'a> {
             // An alternative is changing the `Rc` in some variants of `TypeValue`
             // to `Arc`, as the root cause that prevents `Struct` from being `Send`
             // is the use of `Rc` in `TypeValue`.
-            let serialized_globals = bincode::serde::encode_to_vec(
-                this.root_struct,
-                bincode::config::standard().with_variable_int_encoding(),
-            )
-            .expect("failed to serialize global variables");
+            let serialized_globals = postcard::to_stdvec(&this.root_struct)
+                .expect("failed to serialize global variables");
 
             let mut filesize_bounds = FxHashMap::default();
             let mut header_constraints = FxHashMap::default();
@@ -905,8 +908,10 @@ impl<'a> Compiler<'a> {
                     warnings: this.warnings.into(),
                     filesize_bounds,
                     header_constraints,
-                    regex_sets: this.regex_sets,
+                    regexp_sets: this.regex_sets,
                     literal_sets: this.literal_sets,
+                    compiled_regexps: Vec::new(),
+                    compiled_regexp_sets: Vec::new(),
                     fast_scan_max_matches: this.fast_scan_max_matches,
                     rules_profiling_enabled: cfg!(feature = "rules-profiling"),
                 },
@@ -935,6 +940,7 @@ impl<'a> Compiler<'a> {
         #[cfg(feature = "logging")]
         info!("WASM module build time: {:?}", Instant::elapsed(&start));
 
+        rules.init_regexp_caches();
         rules.build_ac_automaton();
         rules
     }
@@ -1428,17 +1434,93 @@ impl Compiler<'_> {
     /// The function returns both the content and the path of the included file
     /// relative to the current directory, or an error if the included file could
     /// not be read.
+    ///
+    /// The included file must be located inside one of the include directories
+    /// specified with [`Compiler::add_include_dir`] (or inside the current
+    /// working directory if no include directories were specified) after
+    /// resolving `..` components and symbolic links. This prevents `include`
+    /// statements with absolute paths (e.g. `include "/etc/passwd"`) or paths
+    /// containing `..` from reading files outside the allowed directories. In
+    /// all cases, the included file must be a regular file, which prevents
+    /// reading from devices like `/dev/zero` or named pipes.
+    ///
+    /// A path that can't be resolved, or that escapes the allowed directories
+    /// (including transiently via `..`), is always reported as not found so
+    /// `include` diagnostics don't reveal whether files or directories exist
+    /// outside the allowed directories.
     fn read_included_file(
         &mut self,
         include: &Include,
     ) -> Result<(Vec<u8>, PathBuf), CompileError> {
+        let cwd = env::current_dir().and_then(|dir| dir.canonicalize()).ok();
+
+        // Canonical form of the include directories (or the current working
+        // directory if no include directories were specified), used for
+        // searching included files and making sure that they don't escape
+        // from the allowed directories.
+        let include_roots: Vec<PathBuf> =
+            if let Some(dirs) = &self.include_dirs {
+                dirs.iter().filter_map(|dir| dir.canonicalize().ok()).collect()
+            } else {
+                cwd.clone().into_iter().collect()
+            };
+
+        // Resolves `..` components and symbolic links and ensures the result
+        // stays inside one of the include roots. Any resolution error (such as
+        // `ENOTDIR`, `EACCES`, `ELOOP`, or `ENAMETOOLONG`) is converted to
+        // `NotFound` so paths outside the roots produce the same diagnostic
+        // whether they exist or not.
+        let resolve = |path: &Path| -> Result<PathBuf, io::Error> {
+            path.canonicalize()
+                .ok()
+                .filter(|path| {
+                    include_roots.iter().any(|root| path.starts_with(root))
+                })
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        };
+
         let read_file =
             |path: PathBuf| -> Result<(Vec<u8>, PathBuf), io::Error> {
-                let mut path = path.canonicalize()?;
+                // Make the path absolute so every prefix can be resolved on
+                // its own.
+                let path = match &cwd {
+                    Some(cwd) => cwd.join(path),
+                    None => path,
+                };
+
+                // Only follow `..` when the preceding directory resolves inside
+                // an include root, or when continuing an immediate run of `..`
+                // (walking strictly upward from an in-root directory only
+                // crosses ancestors known to exist). Otherwise a path like
+                // `../priv/../rules/ok.yar` would succeed or fail depending on
+                // whether `priv` exists outside the roots. Replacing `prefix`
+                // with its resolved path keeps the walk linear.
+                let mut prefix = PathBuf::new();
+                let mut prev_was_parent = false;
+                for component in path.components() {
+                    if component == Component::ParentDir {
+                        if !prev_was_parent {
+                            prefix = resolve(&prefix)?;
+                        }
+                        prev_was_parent = true;
+                    } else {
+                        prev_was_parent = false;
+                    }
+                    prefix.push(component);
+                }
+
+                let mut path = resolve(&path)?;
+
+                if !fs::metadata(&path)?.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "included file is not a regular file",
+                    ));
+                }
+
                 let content = fs::read(&path)?;
 
-                if let Ok(cwd) =
-                    env::current_dir().and_then(|dir| dir.canonicalize())
+                if let Some(cwd) = &cwd
                     && let Ok(relative_path) = path.strip_prefix(cwd)
                 {
                     path = relative_path.to_path_buf();
@@ -1448,47 +1530,34 @@ impl Compiler<'_> {
             };
 
         // Look for the included file in the directory at the top of the
-        // include stack.
-        if let Some(dir) =
-            self.include_stack.last().and_then(|path| path.parent())
-            && let Ok(result) = read_file(dir.join(include.file_name))
-        {
-            return Ok(result);
-        }
+        // include stack first, followed by the include directories (or the
+        // current directory if none were specified), in the order they were
+        // specified.
+        let current_dir =
+            self.include_stack.last().and_then(|path| path.parent());
 
-        // If one or more include directory were specified, try to find the
-        // included file in them, in the order they were specified. Otherwise,
-        // try to find the included file in the current directory.
-        if let Some(include_dirs) = &self.include_dirs {
-            if let Some(result) = include_dirs
-                .iter()
-                .find_map(|dir| read_file(dir.join(include.file_name)).ok())
-            {
-                Ok(result)
-            } else {
-                Err(IncludeNotFound::build(
-                    &self.report_builder,
-                    include.file_name.to_string(),
-                    self.report_builder.span_to_code_loc(include.span()),
-                ))
-            }
-        } else {
-            read_file(PathBuf::from(include.file_name)).map_err(|err| {
-                if err.kind() == io::ErrorKind::NotFound {
-                    IncludeNotFound::build(
-                        &self.report_builder,
-                        include.file_name.to_string(),
-                        self.report_builder.span_to_code_loc(include.span()),
-                    )
-                } else {
-                    IncludeError::build(
+        for dir in current_dir
+            .into_iter()
+            .chain(include_roots.iter().map(PathBuf::as_path))
+        {
+            match read_file(dir.join(include.file_name)) {
+                Ok(result) => return Ok(result),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(IncludeError::build(
                         &self.report_builder,
                         self.report_builder.span_to_code_loc(include.span()),
                         err.to_string(),
-                    )
+                    ));
                 }
-            })
+            }
         }
+
+        Err(IncludeNotFound::build(
+            &self.report_builder,
+            include.file_name.to_string(),
+            self.report_builder.span_to_code_loc(include.span()),
+        ))
     }
 }
 
@@ -1498,6 +1567,12 @@ impl Compiler<'_> {
         I: Iterator<Item = &'a ast::Item<'a>>,
     {
         let mut already_imported = FxHashMap::default();
+
+        // Identifiers that are not defined because this source file imports
+        // a banned module: the module itself, and the rules that were ignored
+        // for depending on it. Each identifier is associated to the index in
+        // `self.errors` of the error produced by the `import` statement.
+        let mut banned_identifiers = HashMap::new();
 
         for item in items {
             match item {
@@ -1528,6 +1603,11 @@ impl Compiler<'_> {
                     // Import the module. This updates `self.root_struct` if
                     // necessary.
                     if let Err(err) = self.c_import(import) {
+                        if self.banned_modules.contains_key(import.module_name)
+                        {
+                            banned_identifiers
+                                .insert(import.module_name, self.errors.len());
+                        }
                         self.errors.push(err);
                     }
                 }
@@ -1585,7 +1665,7 @@ impl Compiler<'_> {
                         SourceCode::from(included_src.as_slice()).with_origin(
                             // In Windows the paths separators are backslashes, but we
                             // want to use slashes.
-                            included_path.to_str().unwrap().replace("\\", "/"),
+                            included_path.to_string_lossy().replace("\\", "/"),
                         );
 
                     self.include_stack.push(included_path);
@@ -1604,6 +1684,31 @@ impl Compiler<'_> {
                 }
                 ast::Item::Rule(rule) => {
                     if let Err(err) = self.c_rule(rule) {
+                        // If the error is due to an unknown identifier, and
+                        // the identifier is a banned module imported by this
+                        // source file, or a rule that depends on it, the
+                        // rule is ignored without producing additional
+                        // errors. The error that matters is the one already
+                        // produced by the `import` statement.
+                        let banned_import_err = match &err {
+                            CompileError::UnknownIdentifier(unknown) => {
+                                banned_identifiers
+                                    .get(unknown.identifier())
+                                    .copied()
+                            }
+                            _ => None,
+                        };
+                        if let Some(err_idx) = banned_import_err {
+                            banned_identifiers
+                                .insert(rule.identifier.name, err_idx);
+                            self.ignored_rules.push((
+                                rule.identifier.name.to_string(),
+                                IgnoredRuleReasonInternal::CompileError(
+                                    err_idx,
+                                ),
+                            ));
+                            continue;
+                        }
                         self.ignored_rules.push((
                             rule.identifier.name.to_string(),
                             IgnoredRuleReasonInternal::CompileError(
@@ -1712,8 +1817,8 @@ impl Compiler<'_> {
             for_of_depth: 0,
             features: &self.features,
             loop_iteration_multiplier: 1,
-            regex_sets: &mut self.regex_sets,
-            regex_pool: &mut self.regex_pool,
+            regexp_set: &mut self.regex_sets,
+            regexp_pool: &mut self.regex_pool,
             literal_sets: &mut self.literal_sets,
             literal_pool: &mut self.literal_pool,
         };
@@ -2071,6 +2176,19 @@ impl Compiler<'_> {
                         }
                     }
                 };
+                // The Aho-Corasick automaton built by `Compiler::build` can't
+                // hold more than `max_atoms` atoms across all rules added to
+                // the compiler. Enforce the limit here while the rule can still
+                // be rolled back, since `Compiler::build` is infallible.
+                if self.atoms.len() > self.max_atoms {
+                    self.restore_snapshot(snapshot);
+                    return Err(TooManyAtoms::build(
+                        &self.report_builder,
+                        self.max_atoms,
+                        self.report_builder
+                            .span_to_code_loc(rule.identifier.span()),
+                    ));
+                }
                 pending_patterns.remove(pattern_id);
             }
         }
@@ -2084,7 +2202,7 @@ impl Compiler<'_> {
         let mut ctx = EmitContext {
             current_rule: self.rules.last_mut().unwrap(),
             lit_pool: &mut self.literal_pool,
-            regex_pool: &mut self.regex_pool,
+            regexp_pool: &mut self.regex_pool,
             wasm_symbols: &self.wasm_symbols,
             wasm_exports: &self.wasm_exports,
             exception_handler_stack: Vec::new(),
@@ -2173,6 +2291,24 @@ impl Compiler<'_> {
         // Yes, module exists.
         let module = module.unwrap();
 
+        // Is the module banned? If yes, produce an error. This check is done
+        // before adding the module to `self.root_struct`,
+        // `self.imported_modules` and the symbol table, because a banned
+        // module must not be usable by any rule, nor appear as imported in
+        // the compiled rules. `c_items` takes care of not producing
+        // additional errors due to undefined identifiers when the banned
+        // module is used in some rule condition.
+        if let Some((error_title, error_msg)) =
+            self.banned_modules.get(module_name)
+        {
+            return Err(CustomError::build(
+                &self.report_builder,
+                error_title.clone(),
+                error_msg.clone(),
+                self.report_builder.span_to_code_loc(import.span()),
+            ));
+        }
+
         // If the module has not been added to `self.root_struct` and
         // `self.imported_modules`, do it.
         if !self.root_struct.has_field(module_name) {
@@ -2205,21 +2341,6 @@ impl Compiler<'_> {
                 module_name,
                 self.root_struct.lookup(module_name).unwrap(),
             );
-        }
-
-        // Is the module banned? If yes, produce an error. Notice however that
-        // this check is done after the module has been added to the symbol
-        // table because we don't want additional errors due to undefined
-        // identifiers when the banned module is used in some rule condition.
-        if let Some((error_title, error_msg)) =
-            self.banned_modules.get(module_name)
-        {
-            return Err(CustomError::build(
-                &self.report_builder,
-                error_title.clone(),
-                error_msg.clone(),
-                self.report_builder.span_to_code_loc(import.span()),
-            ));
         }
 
         Ok(())
@@ -2455,10 +2576,6 @@ impl Compiler<'_> {
         // of literals. Most patterns fall in this category.
         let mut flags = SubPatternFlags::empty();
 
-        if pattern.flags.contains(PatternFlags::Nocase) {
-            flags.insert(SubPatternFlags::Nocase);
-        }
-
         if pattern.flags.contains(PatternFlags::Fullword) {
             flags.insert(SubPatternFlags::FullwordLeft);
             flags.insert(SubPatternFlags::FullwordRight);
@@ -2530,20 +2647,20 @@ impl Compiler<'_> {
         let raw = !flags.contains(PatternFlags::WideOnly);
         let wide = flags
             .intersects(PatternFlags::WideOnly | PatternFlags::WideAndAscii);
-        let case_insensitive = flags.contains(PatternFlags::Nocase);
         let full_word = flags.contains(PatternFlags::Fullword);
 
+        // With `/i` or `nocase` the regexp parser already expands letters into
+        // case-insensitive classes (e.g., `/abc/i` -> `[aA][bB][cC]`). Any
+        // literal remaining in the HIR either has no letters or comes from a
+        // `(?-i:...)` section, so it must always be matched case-sensitively.
         let mut flags = SubPatternFlags::empty();
-
-        if case_insensitive {
-            flags.insert(SubPatternFlags::Nocase);
-        }
 
         if full_word {
             flags.insert(SubPatternFlags::FullwordLeft);
             flags.insert(SubPatternFlags::FullwordRight);
         }
 
+        let max_atoms = self.max_atoms;
         let mut process_literal = |literal: &hir::Literal, wide: bool| {
             let pattern_lit_id =
                 self.intern_literal(literal.0.as_bytes(), wide);
@@ -2561,21 +2678,14 @@ impl Compiler<'_> {
                 flags,
             };
 
-            if case_insensitive {
-                self.add_sub_pattern(
-                    pattern_id,
-                    sub_pattern,
-                    best_atom.case_combinations(),
-                    SubPatternAtom::from_atom,
-                );
-            } else {
-                self.add_sub_pattern(
-                    pattern_id,
-                    sub_pattern,
-                    iter::once(best_atom),
-                    SubPatternAtom::from_atom,
-                );
-            }
+            self.add_sub_pattern(
+                pattern_id,
+                sub_pattern,
+                iter::once(best_atom),
+                SubPatternAtom::from_atom,
+            );
+
+            self.atoms.len()
         };
 
         let inner;
@@ -2601,11 +2711,11 @@ impl Compiler<'_> {
                     .iter()
                     .map(|l| cast!(l.kind(), hir::HirKind::Literal));
                 for literal in literals {
-                    if raw {
-                        process_literal(literal, false);
+                    if raw && process_literal(literal, false) > max_atoms {
+                        break;
                     }
-                    if wide {
-                        process_literal(literal, true);
+                    if wide && process_literal(literal, true) > max_atoms {
+                        break;
                     }
                 }
             }
@@ -2626,14 +2736,11 @@ impl Compiler<'_> {
         let raw = !flags.contains(PatternFlags::WideOnly);
         let wide = flags
             .intersects(PatternFlags::WideOnly | PatternFlags::WideAndAscii);
-        let case_insensitive = flags.contains(PatternFlags::Nocase);
         let full_word = flags.contains(PatternFlags::Fullword);
 
+        // HIR literals must always be matched case-sensitively (see comment in
+        // `c_alternation_literal`).
         let mut common_flags = SubPatternFlags::empty();
-
-        if case_insensitive {
-            common_flags.insert(SubPatternFlags::Nocase);
-        }
 
         if matches!(leading.is_greedy(), Some(true)) {
             common_flags.insert(SubPatternFlags::GreedyRegexp);
@@ -2697,6 +2804,9 @@ impl Compiler<'_> {
         }
 
         for (i, p) in trailing.iter().enumerate() {
+            if self.atoms.len() > self.max_atoms {
+                break;
+            }
             let mut flags = common_flags;
 
             // The last pattern in the chain has the `LastInChain` flag and
@@ -3082,79 +3192,79 @@ impl From<RuleId> for i32 {
 
 /// ID associated to each regexp used in a rule condition.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub(crate) struct RegexId(i32);
+pub(crate) struct RegExpId(i32);
 
-impl From<i32> for RegexId {
+impl From<i32> for RegExpId {
     #[inline]
     fn from(value: i32) -> Self {
         Self(value)
     }
 }
 
-impl From<u32> for RegexId {
+impl From<u32> for RegExpId {
     #[inline]
     fn from(value: u32) -> Self {
         Self(value.try_into().unwrap())
     }
 }
 
-impl From<i64> for RegexId {
+impl From<i64> for RegExpId {
     #[inline]
     fn from(value: i64) -> Self {
         Self(value.try_into().unwrap())
     }
 }
 
-impl From<RegexId> for usize {
+impl From<RegExpId> for usize {
     #[inline]
-    fn from(value: RegexId) -> Self {
+    fn from(value: RegExpId) -> Self {
         value.0 as usize
     }
 }
 
-impl From<RegexId> for i32 {
+impl From<RegExpId> for i32 {
     #[inline]
-    fn from(value: RegexId) -> Self {
+    fn from(value: RegExpId) -> Self {
         value.0
     }
 }
 
-impl From<RegexId> for u32 {
+impl From<RegExpId> for u32 {
     #[inline]
-    fn from(value: RegexId) -> Self {
+    fn from(value: RegExpId) -> Self {
         value.0.try_into().unwrap()
     }
 }
 
-/// ID associated to each grouped `RegexSet`.
+/// ID associated to each grouped `RegexpSet`.
 ///
 /// When compiling multiple rules, identical string expressions (such as a
 /// specific field access like `vt.net.domain.raw`) are frequently matched
 /// against multiple distinct regular expressions. To optimize these
 /// evaluations, the compiler identifies identical targets, assigns them a
-/// unique `RegexSetId`, and groups all their associated regular expressions
+/// unique `RegExpSetId`, and groups all their associated regular expressions
 /// together. At runtime, the entire set is evaluated simultaneously in a
 /// single pass.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
-pub(crate) struct RegexSetId(i32);
+pub(crate) struct RegExpSetId(i32);
 
-impl From<i32> for RegexSetId {
+impl From<i32> for RegExpSetId {
     #[inline]
     fn from(value: i32) -> Self {
         Self(value)
     }
 }
 
-impl From<RegexSetId> for usize {
+impl From<RegExpSetId> for usize {
     #[inline]
-    fn from(value: RegexSetId) -> Self {
+    fn from(value: RegExpSetId) -> Self {
         value.0 as usize
     }
 }
 
-impl From<RegexSetId> for i32 {
+impl From<RegExpSetId> for i32 {
     #[inline]
-    fn from(value: RegexSetId) -> Self {
+    fn from(value: RegExpSetId) -> Self {
         value.0
     }
 }
@@ -3450,14 +3560,15 @@ impl Warnings {
                 && let Some(spans) =
                     self.suppressed_warnings.get(warning.code())
             {
-                'l: for disabled_span in spans {
-                    for label in warning.labels() {
-                        if disabled_span.contains(label.span()) {
-                            warn = false;
-                            break 'l;
-                        }
-                    }
-                }
+                // Use `label_spans()` instead of `labels()` to avoid acquiring
+                // the code cache lock and computing line/column numbers when
+                // only the label spans are needed.
+                warn = !spans.iter().any(|suppressed_span| {
+                    warning
+                        .report()
+                        .label_spans()
+                        .any(|label_span| suppressed_span.contains(label_span))
+                });
             }
 
             if warn {
@@ -3510,10 +3621,15 @@ impl Warnings {
 
     /// Suppress the warning with the given code, for the given span.
     pub fn suppress(&mut self, code: &str, span: Span) {
-        self.suppressed_warnings
-            .entry(code.to_string())
-            .or_default()
-            .push(span);
+        let spans =
+            self.suppressed_warnings.entry(code.to_string()).or_default();
+
+        // A comment that suppresses the same warning multiple times (e.g.
+        // `// suppress: foo, foo`) produces consecutive calls with the same
+        // span. Don't store the span more than once.
+        if spans.last() != Some(&span) {
+            spans.push(span);
+        }
     }
 
     #[inline]

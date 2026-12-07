@@ -1,5 +1,6 @@
 mod commands;
 mod config;
+mod console;
 mod help;
 mod walk;
 
@@ -53,7 +54,7 @@ fn main() -> anyhow::Result<()> {
         process::exit(EXIT_ERROR);
     }));
 
-    let args = cli().get_matches_from(wild::args());
+    let args = cli().get_matches_from(wild::args_os());
 
     // The config file is either the one specified by `--config` or
     // `$HOME/.yara-x.toml`. If the file does not exist, or $HOME is
@@ -86,6 +87,7 @@ fn main() -> anyhow::Result<()> {
         Some(("fmt", args)) => commands::exec_fmt(args, &config),
         Some(("scan", args)) => commands::exec_scan(args, &config),
         Some(("dump", args)) => commands::exec_dump(args),
+        Some(("modules", args)) => commands::exec_modules(args),
         Some(("compile", args)) => commands::exec_compile(args, &config),
         Some(("completion", args)) => commands::exec_completion(args),
         Some(("deps", args)) => commands::exec_deps(args),

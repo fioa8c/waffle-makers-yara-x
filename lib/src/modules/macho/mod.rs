@@ -5,8 +5,6 @@
 //! both protobuf structure fields and constants. This together with
 //! also exported functions can be later used in YARA rules.
 
-use std::cell::RefCell;
-
 use bstr::BString;
 use itertools::Itertools;
 use md5::{Digest, Md5};
@@ -19,18 +17,15 @@ mod parser;
 #[cfg(test)]
 mod tests;
 
-thread_local!(
-    static DYLIB_MD5_CACHE: RefCell<Option<String>> =
-        const { RefCell::new(None) };
-    static ENTITLEMENT_MD5_CACHE: RefCell<Option<String>> =
-        const { RefCell::new(None) };
-    static EXPORT_MD5_CACHE: RefCell<Option<String>> =
-        const { RefCell::new(None) };
-    static IMPORT_MD5_CACHE: RefCell<Option<String>> =
-        const { RefCell::new(None) };
-    static SYM_MD5_CACHE: RefCell<Option<String>> =
-        const { RefCell::new(None) };
-);
+/// Results memoized by the module's functions for the current scan.
+#[derive(Default)]
+struct Cache {
+    dylib_hash: Option<String>,
+    entitlement_hash: Option<String>,
+    export_hash: Option<String>,
+    import_hash: Option<String>,
+    symhash: Option<String>,
+}
 
 /// Get the index of a Mach-O file within a fat binary based on CPU type.
 ///
@@ -55,7 +50,7 @@ fn file_index_type(ctx: &mut ScanContext, type_arg: i64) -> Option<i64> {
     let nfat = macho.nfat_arch?;
 
     // Iterate over fat_arch up to nfat entries
-    for i in 0..nfat as usize {
+    for i in 0..(nfat as usize).min(macho.fat_arch.len()) {
         if let Some(arch) = macho.fat_arch.get(i)
             && let Some(cputype) = arch.cputype
             && cputype as i64 == type_arg
@@ -95,7 +90,7 @@ fn file_index_subtype(
     let nfat = macho.nfat_arch?;
 
     // Iterate over fat_arch up to nfat entries
-    for i in 0..nfat as usize {
+    for i in 0..(nfat as usize).min(macho.fat_arch.len()) {
         if let Some(arch) = macho.fat_arch.get(i)
             && let (Some(cputype), Some(cpusubtype)) =
                 (arch.cputype, arch.cpusubtype)
@@ -132,13 +127,17 @@ fn ep_for_arch_type(ctx: &mut ScanContext, type_arg: i64) -> Option<i64> {
     let nfat = macho.nfat_arch?;
 
     // Iterate over fat_arch up to nfat entries
-    for i in 0..nfat as usize {
+    for i in 0..(nfat as usize).min(macho.fat_arch.len()) {
         if let Some(arch) = macho.fat_arch.get(i)
             && let Some(cputype) = arch.cputype
             && cputype as i64 == type_arg
         {
             let file_offset = arch.offset?;
-            let entry_point = macho.file.get(i)?.entry_point?;
+            let file = macho.file.get(i)?;
+            if file.cputype != arch.cputype {
+                return None;
+            }
+            let entry_point = file.entry_point?;
             return file_offset.checked_add(entry_point);
         }
     }
@@ -174,7 +173,7 @@ fn ep_for_arch_subtype(
     let nfat = macho.nfat_arch?;
 
     // Iterate over fat_arch up to nfat entries
-    for i in 0..nfat as usize {
+    for i in 0..(nfat as usize).min(macho.fat_arch.len()) {
         if let Some(arch) = macho.fat_arch.get(i)
             && let (Some(cputype), Some(cpusubtype)) =
                 (arch.cputype, arch.cpusubtype)
@@ -182,7 +181,13 @@ fn ep_for_arch_subtype(
             && cpusubtype as i64 == subtype_arg
         {
             let file_offset = arch.offset?;
-            let entry_point = macho.file.get(i)?.entry_point?;
+            let file = macho.file.get(i)?;
+            if file.cputype != arch.cputype
+                || file.cpusubtype != arch.cpusubtype
+            {
+                return None;
+            }
+            let entry_point = file.entry_point?;
             return file_offset.checked_add(entry_point);
         }
     }
@@ -325,13 +330,9 @@ fn has_export(ctx: &ScanContext, export: RuntimeString) -> Option<bool> {
 /// Returns a md5 hash of the dylibs designated in the mach-o binary
 #[module_export]
 fn dylib_hash(ctx: &mut ScanContext) -> Option<Lowercase<FixedLenString<32>>> {
-    let cached = DYLIB_MD5_CACHE.with(
-        |cache| -> Option<Lowercase<FixedLenString<32>>> {
-            cache.borrow().as_deref().map(|s| {
-                Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
-            })
-        },
-    );
+    let cached = ctx.module_state::<Cache>().dylib_hash.as_deref().map(|s| {
+        Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
+    });
 
     if cached.is_some() {
         return cached;
@@ -369,9 +370,7 @@ fn dylib_hash(ctx: &mut ScanContext) -> Option<Lowercase<FixedLenString<32>>> {
 
     let digest = hex::encode(md5_hash.finalize());
 
-    DYLIB_MD5_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some(digest.clone());
-    });
+    ctx.module_state::<Cache>().dylib_hash = Some(digest.clone());
 
     Some(Lowercase::<FixedLenString<32>>::new(digest))
 }
@@ -381,13 +380,10 @@ fn dylib_hash(ctx: &mut ScanContext) -> Option<Lowercase<FixedLenString<32>>> {
 fn entitlement_hash(
     ctx: &mut ScanContext,
 ) -> Option<Lowercase<FixedLenString<32>>> {
-    let cached = ENTITLEMENT_MD5_CACHE.with(
-        |cache| -> Option<Lowercase<FixedLenString<32>>> {
-            cache.borrow().as_deref().map(|s| {
-                Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
-            })
-        },
-    );
+    let cached =
+        ctx.module_state::<Cache>().entitlement_hash.as_deref().map(|s| {
+            Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
+        });
 
     if cached.is_some() {
         return cached;
@@ -420,9 +416,7 @@ fn entitlement_hash(
 
     let digest = hex::encode(md5_hash.finalize());
 
-    ENTITLEMENT_MD5_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some(digest.clone());
-    });
+    ctx.module_state::<Cache>().entitlement_hash = Some(digest.clone());
 
     Some(Lowercase::<FixedLenString<32>>::new(digest))
 }
@@ -432,13 +426,9 @@ fn entitlement_hash(
 fn export_hash(
     ctx: &mut ScanContext,
 ) -> Option<Lowercase<FixedLenString<32>>> {
-    let cached = EXPORT_MD5_CACHE.with(
-        |cache| -> Option<Lowercase<FixedLenString<32>>> {
-            cache.borrow().as_deref().map(|s| {
-                Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
-            })
-        },
-    );
+    let cached = ctx.module_state::<Cache>().export_hash.as_deref().map(|s| {
+        Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
+    });
 
     if cached.is_some() {
         return cached;
@@ -471,9 +461,7 @@ fn export_hash(
 
     let digest = hex::encode(md5_hash.finalize());
 
-    EXPORT_MD5_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some(digest.clone());
-    });
+    ctx.module_state::<Cache>().export_hash = Some(digest.clone());
 
     Some(Lowercase::<FixedLenString<32>>::new(digest))
 }
@@ -483,13 +471,9 @@ fn export_hash(
 fn import_hash(
     ctx: &mut ScanContext,
 ) -> Option<Lowercase<FixedLenString<32>>> {
-    let cached = IMPORT_MD5_CACHE.with(
-        |cache| -> Option<Lowercase<FixedLenString<32>>> {
-            cache.borrow().as_deref().map(|s| {
-                Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
-            })
-        },
-    );
+    let cached = ctx.module_state::<Cache>().import_hash.as_deref().map(|s| {
+        Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
+    });
 
     if cached.is_some() {
         return cached;
@@ -522,9 +506,7 @@ fn import_hash(
 
     let digest = hex::encode(md5_hash.finalize());
 
-    IMPORT_MD5_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some(digest.clone());
-    });
+    ctx.module_state::<Cache>().import_hash = Some(digest.clone());
 
     Some(Lowercase::<FixedLenString<32>>::new(digest))
 }
@@ -533,12 +515,9 @@ fn import_hash(
 /// as defined by http://github.com/threatstream/symhash
 #[module_export]
 fn symhash(ctx: &mut ScanContext) -> Option<Lowercase<FixedLenString<32>>> {
-    let cached =
-        SYM_MD5_CACHE.with(|cache| -> Option<Lowercase<FixedLenString<32>>> {
-            cache.borrow().as_deref().map(|s| {
-                Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
-            })
-        });
+    let cached = ctx.module_state::<Cache>().symhash.as_deref().map(|s| {
+        Lowercase::<FixedLenString<32>>::from_slice(ctx, s.as_bytes())
+    });
 
     if cached.is_some() {
         return cached;
@@ -586,20 +565,12 @@ fn symhash(ctx: &mut ScanContext) -> Option<Lowercase<FixedLenString<32>>> {
 
     let digest = hex::encode(md5_hash.finalize());
 
-    SYM_MD5_CACHE.with(|cache| {
-        *cache.borrow_mut() = Some(digest.clone());
-    });
+    ctx.module_state::<Cache>().symhash = Some(digest.clone());
 
     Some(Lowercase::<FixedLenString<32>>::new(digest))
 }
 
 fn main(_ctx: &mut ModuleContext, data: &[u8]) -> Result<Macho, ModuleError> {
-    DYLIB_MD5_CACHE.with(|cache| *cache.borrow_mut() = None);
-    ENTITLEMENT_MD5_CACHE.with(|cache| *cache.borrow_mut() = None);
-    EXPORT_MD5_CACHE.with(|cache| *cache.borrow_mut() = None);
-    IMPORT_MD5_CACHE.with(|cache| *cache.borrow_mut() = None);
-    SYM_MD5_CACHE.with(|cache| *cache.borrow_mut() = None);
-
     match parser::MachO::parse(data) {
         Ok(macho) => Ok(macho.into()),
         Err(_) => Ok(Macho::new()),

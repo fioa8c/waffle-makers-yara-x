@@ -1,11 +1,12 @@
+use std::collections::BTreeMap;
 use std::mem;
 use std::ops::Range;
 
-use nom::bytes::complete::{take, take_till};
-use nom::combinator::{map, map_res, verify};
-use nom::multi::{count, many0};
-use nom::number::complete::{le_u32, u16, u32, u64, u8};
+use nom::bytes::complete::take;
+use nom::combinator::{iterator, map, map_res, verify};
+use nom::multi::count;
 use nom::number::Endianness;
+use nom::number::complete::{le_u32, u8, u16, u32, u64};
 use nom::{Err, IResult, Parser};
 use num_derive::FromPrimitive;
 use num_traits::FromPrimitive;
@@ -108,6 +109,7 @@ impl ElfParser {
 
         let segments = self.parse_segments(&ehdr, elf);
         let sections = self.parse_sections(&ehdr, elf);
+        let mut load_map = None;
 
         for s in segments.iter().flatten() {
             let mut segment = elf::Segment::new();
@@ -125,30 +127,44 @@ impl ElfParser {
 
             self.result.segments.push(segment);
 
-            if s.type_ == Self::ELF_PT_DYNAMIC {
-                self.result.dynamic.extend(self.parse_dyn_entries(elf, s));
+            if s.type_ == Self::ELF_PT_DYNAMIC
+                && self.result.dynamic.len() < Self::MAX_DYNAMIC_ENTRIES
+            {
+                let load_map = load_map.get_or_insert_with(|| {
+                    LoadMap::from_segments(
+                        segments.as_deref().unwrap_or(&[]),
+                        elf.len(),
+                    )
+                });
+                let rem =
+                    Self::MAX_DYNAMIC_ENTRIES - self.result.dynamic.len();
+                self.result.dynamic.extend(self.parse_dyn_entries(
+                    elf,
+                    load_map,
+                    s,
+                    rem,
+                ));
             }
         }
 
         self.result.dynamic_section_entries =
             Some(self.result.dynamic.len().try_into().unwrap());
 
-        // If the number of sections is greater than ELF_SHN_LORESERVE the
-        // header is probably corrupt, exit early.
-        if ehdr.sh_entry_count >= Self::ELF_SHN_LORESERVE {
-            return Ok(mem::take(&mut self.result));
-        }
-
+        // Compute the entry point before checking whether the section table
+        // was parsed: for executables and shared objects it depends only on
+        // the segments, so a missing or bogus section table must not prevent
+        // the entry point from being resolved.
         if let Some(elf_type) = self.result.type_
-            && ehdr.entry_point != 0 {
-                self.result.entry_point = Self::rva_to_offset(
-                    elf_type,
-                    segments.as_deref().unwrap_or(&[]),
-                    sections.as_deref().unwrap_or(&[]),
-                    ehdr.entry_point,
-                )
-                .map(|offset| offset as i64)
-            }
+            && ehdr.entry_point != 0
+        {
+            self.result.entry_point = Self::rva_to_offset(
+                elf_type,
+                segments.as_deref().unwrap_or(&[]),
+                sections.as_deref().unwrap_or(&[]),
+                ehdr.entry_point,
+            )
+            .map(|offset| offset as i64)
+        }
 
         let sections = match sections {
             Some(sections) => sections,
@@ -159,6 +175,7 @@ impl ElfParser {
         // the section names. The `ehdr.sh_str_table_index` field contains the
         // index for that section in the section table.
         let shstrtab = sections.get(ehdr.sh_str_tab_index as usize);
+        let mut total_name_bytes = 0usize;
 
         for s in sections.iter() {
             let mut section = elf::Section::new();
@@ -167,7 +184,17 @@ impl ElfParser {
             section.address = Some(s.addr as i64);
             section.size = Some(s.size as i64);
             section.offset = Some(s.offset as i64);
-            section.name = Self::parse_name(elf, shstrtab, s.name);
+            if total_name_bytes < Self::MAX_TOTAL_NAME_BYTES
+                && let Some(name) = Self::parse_name(
+                    elf,
+                    shstrtab,
+                    s.name,
+                    Self::MAX_SECTION_NAME_LEN,
+                )
+            {
+                total_name_bytes = total_name_bytes.saturating_add(name.len());
+                section.name = Some(name);
+            }
             section.type_ = Some(EnumOrUnknown::<elf::SectionType>::from_i32(
                 s.type_ as i32,
             ));
@@ -179,6 +206,7 @@ impl ElfParser {
         self.result.symtab.extend(self.parse_sym_table(
             elf,
             sections.as_slice(),
+            &mut total_name_bytes,
             |section| section.type_ == Self::ELF_SHT_SYMTAB,
         ));
 
@@ -189,6 +217,7 @@ impl ElfParser {
         self.result.dynsym.extend(self.parse_sym_table(
             elf,
             sections.as_slice(),
+            &mut total_name_bytes,
             |section| section.type_ == Self::ELF_SHT_DYNSYM,
         ));
 
@@ -206,6 +235,7 @@ impl ElfParser {
     // 64-bit ELF file
     const ELF_DATA_2LSB: u8 = 0x01;
     const ELF_DATA_2MSB: u8 = 0x02;
+    const ELF_PT_LOAD: u32 = 0x01;
     const ELF_PT_DYNAMIC: u32 = 0x02;
     const ELF_SHN_LORESERVE: u16 = 0xFF00;
     const ELF_DT_NULL: u64 = 0;
@@ -213,6 +243,12 @@ impl ElfParser {
     const ELF_SHT_SYMTAB: u32 = 2;
     const ELF_SHT_NOBITS: u32 = 8;
     const ELF_SHT_DYNSYM: u32 = 11;
+
+    pub(crate) const MAX_SECTION_NAME_LEN: usize = 1024;
+    pub(crate) const MAX_SYM_NAME_LEN: usize = 4096;
+    pub(crate) const MAX_SYMBOLS: usize = 200_000;
+    pub(crate) const MAX_TOTAL_NAME_BYTES: usize = 32 * 1024 * 1024;
+    pub(crate) const MAX_DYNAMIC_ENTRIES: usize = 10_000;
 
     /// Parses an offset or address.
     ///
@@ -240,31 +276,41 @@ impl ElfParser {
         rva: u64,
     ) -> Option<u64> {
         match elf_type.enum_value() {
-            Ok(elf::Type::ET_EXEC) | Ok(elf::Type::ET_DYN) => {
-                for segment in segments.iter() {
-                    if segment.virt_addr_range()?.contains(&rva) {
-                        return segment
-                            .offset
-                            .checked_add(rva - segment.virt_addr);
-                    }
-                }
-            }
-            _ => {
-                for section in sections.iter() {
-                    if section.type_ != Self::ELF_SHT_NOBITS
-                        && section.type_ != Self::ELF_SHT_NULL
-                        && section.addr_range()?.contains(&rva)
-                    {
-                        return section.offset.checked_add(rva - section.addr);
-                    }
-                }
-            }
+            // Executables (`ET_EXEC`) and shared libraries / PIE executables
+            // (`ET_DYN`) are execution-view files mapped by the loader using
+            // program headers; section headers are optional and may be
+            // stripped. Only `PT_LOAD` segments are mapped into memory, in
+            // program header table order (later mappings replace earlier ones
+            // at overlapping addresses). Search from the back so the last
+            // matching `PT_LOAD` wins, and ignore segments with overflowing
+            // address ranges instead of aborting the search.
+            Ok(elf::Type::ET_EXEC) | Ok(elf::Type::ET_DYN) => segments
+                .iter()
+                .filter(|s| s.type_ == Self::ELF_PT_LOAD)
+                .rfind(|s| {
+                    s.virt_addr_range()
+                        .is_some_and(|range| range.contains(&rva))
+                })
+                .and_then(|s| s.offset.checked_add(rva - s.virt_addr)),
+            // Other ELF types (primarily `ET_REL` relocatable object files)
+            // are linking-view files without program headers, so translate
+            // through the section headers instead.
+            _ => sections
+                .iter()
+                .filter(|s| {
+                    s.type_ != Self::ELF_SHT_NOBITS
+                        && s.type_ != Self::ELF_SHT_NULL
+                })
+                .find(|s| {
+                    s.addr_range().is_some_and(|range| range.contains(&rva))
+                })
+                .and_then(|s| s.offset.checked_add(rva - s.addr)),
         }
-        None
     }
 
     fn parse_segments(&self, ehdr: &Ehdr, input: &[u8]) -> Option<Vec<Phdr>> {
-        input.get(ehdr.ph_offset as usize..).and_then(|segments| {
+        let offset = usize::try_from(ehdr.ph_offset).ok()?;
+        input.get(offset..).and_then(|segments| {
             count(self.parse_phdr(), ehdr.ph_entry_count as usize)
                 .parse(segments)
                 .map(|(_, segments)| segments)
@@ -273,7 +319,15 @@ impl ElfParser {
     }
 
     fn parse_sections(&self, ehdr: &Ehdr, input: &[u8]) -> Option<Vec<Shdr>> {
-        input.get(ehdr.sh_offset as usize..).and_then(|sections| {
+        // If the number of sections is greater than or equal to
+        // ELF_SHN_LORESERVE the header is probably corrupt, skip parsing the
+        // section table.
+        if ehdr.sh_entry_count >= Self::ELF_SHN_LORESERVE {
+            return None;
+        }
+
+        let offset = usize::try_from(ehdr.sh_offset).ok()?;
+        input.get(offset..).and_then(|sections| {
             count(self.parse_shdr(), ehdr.sh_entry_count as usize)
                 .parse(sections)
                 .map(|(_, sections)| sections)
@@ -441,6 +495,7 @@ impl ElfParser {
         &self,
         elf: &[u8],
         sections: &[Shdr],
+        total_name_bytes: &mut usize,
         predicate: P,
     ) -> Vec<elf::Sym>
     where
@@ -450,40 +505,44 @@ impl ElfParser {
 
         if let Some(symtab) = sections.iter().find(predicate)
             && let Some(range) = symtab.offset_range()
-                && let Some(data) = elf.get(range) {
-                    let syms = many0(self.parse_sym())
-                        .parse(data)
-                        .map(|(_, syms)| syms)
-                        .ok();
+            && let Some(data) = elf.get(range)
+        {
+            let symtabstr = sections.get(symtab.link as usize);
 
-                    let symtabstr = sections.get(symtab.link as usize);
-
-                    for s in syms.iter().flatten() {
-                        let mut sym = elf::Sym::new();
-                        sym.name = Self::parse_name(elf, symtabstr, s.name);
-                        sym.value = Some(s.value as i64);
-                        sym.size = Some(s.size as i64);
-                        sym.shndx = Some(s.shndx.into());
-
-                        sym.type_ =
-                            Some(EnumOrUnknown::<elf::SymType>::from_i32(
-                                (s.info & 0x0f) as i32,
-                            ));
-
-                        sym.bind =
-                            Some(EnumOrUnknown::<elf::SymBind>::from_i32(
-                                (s.info >> 4) as i32,
-                            ));
-
-                        sym.visibility = Some(EnumOrUnknown::<
-                            elf::SymVisibility,
-                        >::from_i32(
-                            (s.other & 0x03) as i32
-                        ));
-
-                        result.push(sym);
-                    }
+            for s in iterator(data, self.parse_sym()).take(Self::MAX_SYMBOLS) {
+                let mut sym = elf::Sym::new();
+                if *total_name_bytes < Self::MAX_TOTAL_NAME_BYTES
+                    && let Some(name) = Self::parse_name(
+                        elf,
+                        symtabstr,
+                        s.name,
+                        Self::MAX_SYM_NAME_LEN,
+                    )
+                {
+                    *total_name_bytes =
+                        total_name_bytes.saturating_add(name.len());
+                    sym.name = Some(name);
                 }
+                sym.value = Some(s.value as i64);
+                sym.size = Some(s.size as i64);
+                sym.shndx = Some(s.shndx.into());
+
+                sym.type_ = Some(EnumOrUnknown::<elf::SymType>::from_i32(
+                    (s.info & 0x0f) as i32,
+                ));
+
+                sym.bind = Some(EnumOrUnknown::<elf::SymBind>::from_i32(
+                    (s.info >> 4) as i32,
+                ));
+
+                sym.visibility =
+                    Some(EnumOrUnknown::<elf::SymVisibility>::from_i32(
+                        (s.other & 0x03) as i32,
+                    ));
+
+                result.push(sym);
+            }
+        }
 
         result
     }
@@ -550,6 +609,7 @@ impl ElfParser {
         elf: &[u8],
         str_table: Option<&Shdr>,
         str_idx: u32,
+        max_len: usize,
     ) -> Option<String> {
         // Strictly speaking, the string table size is determined by the size
         // field in the `Shdr` structure. However, we don't use that field for
@@ -558,26 +618,59 @@ impl ElfParser {
         // 71adb87ee8ee76f32f54c70584ef14f67a4bc6f55df3f847c344726405927a1e
         // have an invalid size in `Shdr` even though they have a perfectly
         // valid string table.
-        let str_table = elf.get(str_table?.offset as usize..elf.len())?;
-        // Take `str_idx` bytes from `section` and from the remaining bytes
-        // read the string until the null terminator is found.
-        let (_, (_, str_bytes)) =
-            take::<u32, &[u8], nom::error::Error<&[u8]>>(str_idx)
-                .and(take_till(|c| c == 0))
-                .parse(str_table)
-                .ok()?;
+        let offset = usize::try_from(str_table?.offset).ok()?;
+        let str_table = elf.get(offset..elf.len())?;
+        let str_idx = usize::try_from(str_idx).ok()?;
+        let remaining = str_table.get(str_idx..)?;
+        let bounded = &remaining[..remaining.len().min(max_len)];
+        let str_bytes = match memchr::memchr(0, bounded) {
+            Some(nul_pos) => &bounded[..nul_pos],
+            None => bounded,
+        };
 
-        Some(String::from_utf8_lossy(str_bytes).to_string())
+        Some(String::from_utf8_lossy(str_bytes).into_owned())
     }
 
-    fn parse_dyn_entries(&self, elf: &[u8], s: &Phdr) -> Vec<elf::Dyn> {
+    /// Returns the slice where the dynamic table described by the `PT_DYNAMIC`
+    /// segment `s` begins.
+    ///
+    /// At runtime the dynamic linker locates the dynamic table by `p_vaddr` in
+    /// the memory image mapped from `PT_LOAD` segments and reads entries until
+    /// `DT_NULL`, ignoring `PT_DYNAMIC`'s `p_offset` and `p_filesz`. We mirror
+    /// that lookup via `load_map` and read up to `DT_NULL` (or EOF / cap).
+    /// When no `PT_LOAD` segment backs `p_vaddr` (for example in stripped
+    /// debuginfo files produced by `objcopy --only-keep-debug`, where
+    /// `p_filesz` is 0, or in segment-less synthetic ELFs), we fall back to
+    /// `p_offset` and `p_filesz` clamped at EOF instead of dropping the table.
+    fn dyn_table<'a>(
+        elf: &'a [u8],
+        load_map: &LoadMap,
+        s: &Phdr,
+    ) -> Option<&'a [u8]> {
+        match load_map.translate(s.virt_addr) {
+            Some(offset) => elf.get(offset..),
+            None => {
+                let range = s.offset_range()?;
+                elf.get(range.start..range.end.min(elf.len()))
+            }
+        }
+    }
+
+    fn parse_dyn_entries(
+        &self,
+        elf: &[u8],
+        load_map: &LoadMap,
+        s: &Phdr,
+        max_entries: usize,
+    ) -> Vec<elf::Dyn> {
         let mut result = vec![];
 
-        if let Some(range) = s.offset_range()
-            && let Some(segment_data) = elf.get(range) {
-                // Parse tuples (tag, value) until the final marker
-                // with tag == ELF_DT_NULL is found.
-                let parser_result = many0(verify(
+        if let Some(segment_data) = Self::dyn_table(elf, load_map, s) {
+            // Parse tuples (tag, value) until the final marker with
+            // tag == ELF_DT_NULL is found, or `max_entries` is reached.
+            let tuples = iterator(
+                segment_data,
+                verify(
                     (
                         // tag (a.k.a type)
                         self.off_or_addr(),
@@ -585,23 +678,152 @@ impl ElfParser {
                         self.off_or_addr(),
                     ),
                     |(tag, _)| *tag != Self::ELF_DT_NULL,
-                ))
-                .parse(segment_data);
+                ),
+            );
 
-                if let Ok((_, tuples)) = parser_result {
-                    for (tag, value) in tuples {
-                        let mut dyn_entry = elf::Dyn::new();
-                        dyn_entry.type_ =
-                            Some(EnumOrUnknown::<elf::DynType>::from_i32(
-                                tag as i32,
-                            ));
-                        dyn_entry.val = Some(value as i64);
-                        result.push(dyn_entry);
-                    }
-                }
+            for (tag, value) in tuples.take(max_entries) {
+                let mut dyn_entry = elf::Dyn::new();
+                dyn_entry.type_ =
+                    Some(EnumOrUnknown::<elf::DynType>::from_i32(tag as i32));
+                dyn_entry.val = Some(value as i64);
+                result.push(dyn_entry);
             }
+        }
 
         result
+    }
+}
+
+/// Disjoint virtual-address-to-file-offset map built from `PT_LOAD` segments.
+///
+/// Each entry `start -> (end, file_offset)` covers `[start, end)` with
+/// `start < end` and `file_offset + (end - start) <= file_len`. Segments are
+/// applied in program-header table order so later mappings replace earlier
+/// ones at overlapping addresses, matching loader semantics.
+///
+/// Each segment adds at most two intervals (itself plus at most one split
+/// tail), so construction over `L` segments is `O(L log L)` amortized and each
+/// lookup is `O(log L)`.
+struct LoadMap(BTreeMap<u64, (u64, u64)>);
+
+impl LoadMap {
+    const PAGE_SIZE: u64 = 0x1000;
+    const PAGE_MASK: u64 = Self::PAGE_SIZE - 1;
+
+    fn page_align_up(addr: u64) -> u64 {
+        let rem = addr & Self::PAGE_MASK;
+        if rem == 0 {
+            addr
+        } else {
+            addr.saturating_add(Self::PAGE_SIZE - rem)
+        }
+    }
+
+    fn from_segments(segments: &[Phdr], file_len: usize) -> Self {
+        let mut map = Self(BTreeMap::new());
+        let file_len = file_len as u64;
+
+        for s in segments {
+            if s.type_ != ElfParser::ELF_PT_LOAD || s.file_size == 0 {
+                continue;
+            }
+
+            let Some(raw_file_end) = s.virt_addr.checked_add(s.file_size)
+            else {
+                continue;
+            };
+
+            // The kernel maps file-backed segments at 4 KiB page boundaries
+            // when `p_vaddr` and `p_offset` are congruent modulo PAGE_SIZE:
+            // the start rounds down, and trailing bytes in the last page stay
+            // file-backed unless `p_memsz > p_filesz` zeroes them for `.bss`.
+            let page_off = s.virt_addr & Self::PAGE_MASK;
+            let page_aligned = (s.offset & Self::PAGE_MASK) == page_off
+                && s.offset >= page_off;
+
+            let (map_vaddr, map_off) = if page_aligned {
+                (s.virt_addr - page_off, s.offset - page_off)
+            } else {
+                (s.virt_addr, s.offset)
+            };
+
+            let Some(avail) = file_len.checked_sub(map_off) else {
+                continue;
+            };
+
+            let file_backed_end = if page_aligned && s.mem_size <= s.file_size {
+                Self::page_align_up(raw_file_end)
+            } else {
+                raw_file_end
+            };
+
+            let mapped_len = (file_backed_end - map_vaddr).min(avail);
+            if mapped_len > 0 {
+                map.insert(map_vaddr, map_vaddr + mapped_len, map_off);
+            }
+
+            // Clear any earlier mappings covered by this segment's zero-filled
+            // `.bss` tail.
+            if s.mem_size > s.file_size
+                && let Some(raw_mem_end) = s.virt_addr.checked_add(s.mem_size)
+            {
+                let bss_end = if page_aligned {
+                    Self::page_align_up(raw_mem_end)
+                } else {
+                    raw_mem_end
+                };
+                if bss_end > raw_file_end {
+                    map.clear_range(raw_file_end, bss_end);
+                }
+            }
+        }
+
+        map
+    }
+
+    fn clear_range(&mut self, start: u64, end: u64) {
+        debug_assert!(start < end);
+
+        let tail = if let Some((&prev_start, prev_val)) =
+            self.0.range_mut(..start).next_back()
+            && prev_val.0 > start
+        {
+            let (prev_end, prev_off) = *prev_val;
+            prev_val.0 = start;
+            (prev_end > end)
+                .then(|| (end, (prev_end, prev_off + (end - prev_start))))
+        } else {
+            None
+        };
+
+        if let Some((tail_start, tail_val)) = tail {
+            self.0.insert(tail_start, tail_val);
+            return;
+        }
+
+        while let Some((&k, &(old_end, old_off))) =
+            self.0.range(start..end).next()
+        {
+            self.0.remove(&k);
+            if old_end > end {
+                self.0.insert(end, (old_end, old_off + (end - k)));
+                break;
+            }
+        }
+    }
+
+    fn insert(&mut self, start: u64, end: u64, file_off: u64) {
+        self.clear_range(start, end);
+        self.0.insert(start, (end, file_off));
+    }
+
+    fn translate(&self, vaddr: u64) -> Option<usize> {
+        self.0
+            .range(..=vaddr)
+            .next_back()
+            .and_then(|(&start, &(end, file_off))| {
+                (vaddr < end).then(|| (file_off + (vaddr - start)) as usize)
+            })
     }
 }
 
@@ -640,9 +862,10 @@ struct Shdr {
 impl Shdr {
     /// Returns the range that occupies the section within the ELF file.
     pub fn offset_range(&self) -> Option<Range<usize>> {
-        Some(
-            self.offset as usize..self.offset.checked_add(self.size)? as usize,
-        )
+        let start = usize::try_from(self.offset).ok()?;
+        let size = usize::try_from(self.size).ok()?;
+        let end = start.checked_add(size)?;
+        Some(start..end)
     }
 
     /// Returns the section's address range.
@@ -666,11 +889,14 @@ struct Phdr {
 
 impl Phdr {
     /// Returns the range that occupies the segment within the ELF file.
+    ///
+    /// Uses saturating addition so an overflowing `file_size` ends at
+    /// `usize::MAX`, letting callers clamp to `elf.len()` when reading up to
+    /// EOF while still failing unclamped `slice::get` calls.
     pub fn offset_range(&self) -> Option<Range<usize>> {
-        Some(
-            self.offset as usize
-                ..self.offset.checked_add(self.file_size)? as usize,
-        )
+        let start = usize::try_from(self.offset).ok()?;
+        let size = usize::try_from(self.file_size).unwrap_or(usize::MAX);
+        Some(start..start.saturating_add(size))
     }
 
     /// Returns the segment's virtual address range.

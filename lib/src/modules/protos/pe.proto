@@ -8,6 +8,7 @@ option (yara.module_options) = {
   name : "pe"
   root_message: "pe.PE"
   cargo_feature: "pe-module"
+  description: "Parses Windows Portable Executable (PE) files and exposes headers, sections, imports, exports, resources, and signatures."
 };
 
 message PE {
@@ -456,6 +457,11 @@ enum Machine {
   MACHINE_SH5 = 0x01a8;
   MACHINE_THUMB = 0x01c2;
   MACHINE_WCEMIPSV2 = 0x0169;
+  MACHINE_TARGET_HOST = 0x0001;
+  MACHINE_SH3E = 0x01a4;
+  MACHINE_TRICORE = 0x0520;
+  MACHINE_CEF = 0x0cef;
+  MACHINE_CEE = 0xc0ee;
 }
 
 enum Subsystem {

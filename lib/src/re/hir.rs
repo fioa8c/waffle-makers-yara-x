@@ -347,14 +347,37 @@ impl Hir {
     }
 
     /// Builds a [`regex_automata::meta::Regex`] from one or more HIRs.
+    ///
+    /// Because [`WhichCaptures::None`](regex_automata::nfa::thompson::WhichCaptures::None)
+    /// is used, the returned [`Regex`](regex_automata::meta::Regex) only
+    /// supports [`is_match`](regex_automata::meta::Regex::is_match); methods
+    /// that report match spans or capture groups (such as `find` or
+    /// `captures`) will always return `None`.
     pub fn build_automata(
         hirs: &[Self],
     ) -> Result<regex_automata::meta::Regex, anyhow::Error> {
-        // Set a size limit for the NFA automata. The default limit (10MB) is
-        // not enough for certain regular expressions seen in the wild, see:
-        // https://github.com/VirusTotal/yara-x/issues/85
         let config = regex_automata::meta::Config::new()
-            .nfa_size_limit(Some(50 * 1024 * 1024));
+            // Set a size limit for the NFA automata. The default limit (10MB)
+            // is not enough for certain regular expressions seen in the wild,
+            // see: https://github.com/VirusTotal/yara-x/issues/85
+            .nfa_size_limit(Some(50 * 1024 * 1024))
+            // Omit all capture states from the Thompson NFA (both explicit
+            // `(...)` groups and the implicit group 0 span). This reduces NFA
+            // size and compile time (notably avoiding NFA blowup on repeated
+            // capturing groups like `/(){4294967295,}/`), lowers memory usage,
+            // and lets `regex_automata` use faster DFA-based engines without
+            // tracking capture slots.
+            //
+            // This is safe because `build_automata` is only used for condition
+            // regexes (`matches` operator, `RegexSet`s, and module functions
+            // like `pe.imports(/.../)`), which only ever query `is_match` and
+            // never inspect capture groups or match spans (pattern regexes in
+            // the `strings` section use `re::fast` and `re::thompson` instead).
+            // Since backreferences are not supported either, omitting captures
+            // never affects `is_match` semantics.
+            .which_captures(
+                regex_automata::nfa::thompson::WhichCaptures::None,
+            );
 
         regex_automata::meta::Builder::new()
             .configure(config)
@@ -416,6 +439,60 @@ impl Hir {
             HirKind::Literal(literal) => Some(literal.0.as_bytes()),
             _ => None,
         }
+    }
+
+    /// If the HIR represents a regular expression that can be reduced to an
+    /// ASCII case-insensitive literal (e.g., `/foobar/i` or `/(?i:foo123)/`),
+    /// returns the lowercased literal bytes.
+    ///
+    /// Returns `None` if any literal byte is an ASCII letter (which must be
+    /// matched case-sensitively, e.g., `/(?-i:A)B/i`) or non-ASCII (since
+    /// `icontains` applies Unicode case-folding while non-Unicode regexps
+    /// match non-ASCII bytes literally).
+    pub fn as_case_insensitive_literal_bytes(&self) -> Option<Vec<u8>> {
+        fn ascii_case_pair(class: &ClassBytes) -> Option<u8> {
+            let [r1, r2] = class.ranges() else { return None };
+            if r1.start() == r1.end()
+                && r2.start() == r2.end()
+                && r1.start().is_ascii_uppercase()
+                && r2.start() == r1.start().to_ascii_lowercase()
+            {
+                Some(r2.start())
+            } else {
+                None
+            }
+        }
+
+        let parts = match self.inner.kind() {
+            HirKind::Class(Class::Bytes(class)) => {
+                return ascii_case_pair(class).map(|b| vec![b]);
+            }
+            HirKind::Concat(parts) => parts.as_slice(),
+            _ => return None,
+        };
+
+        let mut bytes = Vec::new();
+        let mut has_case_pair = false;
+
+        for part in parts {
+            match part.kind() {
+                HirKind::Class(Class::Bytes(class)) => {
+                    bytes.push(ascii_case_pair(class)?);
+                    has_case_pair = true;
+                }
+                HirKind::Literal(lit)
+                    if lit
+                        .0
+                        .iter()
+                        .all(|b| b.is_ascii() && !b.is_ascii_alphabetic()) =>
+                {
+                    bytes.extend_from_slice(&lit.0);
+                }
+                _ => return None,
+            }
+        }
+
+        has_case_pair.then_some(bytes)
     }
 }
 
@@ -808,5 +885,20 @@ mod tests {
             Hir::literal([0x02]),
         ]);
         assert!(unsplit.try_extract_literal_with_mask().is_none());
+    }
+
+    #[test]
+    fn build_automata_empty_captures() {
+        let parser = crate::re::parser::Parser::new();
+        for pat in [
+            "/(){4294967295,}/",
+            "/(){4294967295}/",
+            "/(){0,4294967295}/",
+            "/(a{11}(){4294967295}){11}/",
+        ] {
+            let hir = parser.parse(&crate::types::Regexp::new(pat)).unwrap();
+            let re = Hir::build_automata(&[hir]).unwrap();
+            assert!(re.is_match(&b"a".repeat(121)));
+        }
     }
 }
