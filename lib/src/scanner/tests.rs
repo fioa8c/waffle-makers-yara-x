@@ -1046,11 +1046,14 @@ fn scan_options_label_is_always_available() {
 #[cfg(feature = "rules-profiling")]
 #[test]
 fn rules_profiling_per_file_offenders() {
+    // A million iterations per scan, as in upstream's `rules_profiling`
+    // test, so the three scans together are far above the 100ms threshold
+    // of `slowest_rules` on any host.
     let rules = crate::compile(
         r#"
     rule slow {
       condition:
-        for any i in (0..200000) : (
+        for any i in (0..1000000) : (
            uint8(i % filesize) == 0xCC
         )
     }
@@ -1081,15 +1084,14 @@ fn rules_profiling_per_file_offenders() {
     assert!(offender_labels.contains(&"medium"));
     assert_sorted_descending(&offenders);
 
-    // `slowest_rules` hides rules under 100ms cumulative, so whether it
-    // returns the rule depends on the host. When it does, it must expose
-    // the same offenders.
+    // Both public accessors expose the same offenders.
     let slowest = scanner.slowest_rules(1);
-    if let Some(rule) = slowest.first() {
-        assert_eq!(rule.top_offenders.len(), offenders.len());
-        for (a, b) in rule.top_offenders.iter().zip(offenders.iter()) {
-            assert_eq!(a.label, b.label);
-        }
+    assert_eq!(slowest.len(), 1, "the rule must cross 100ms");
+    let rule_times = scanner.rule_times();
+    for top_offenders in
+        [&slowest[0].top_offenders, &rule_times[0].top_offenders]
+    {
+        assert_eq!(top_offenders, &offenders);
     }
 }
 
