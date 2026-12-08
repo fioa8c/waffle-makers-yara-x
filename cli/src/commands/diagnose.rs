@@ -56,9 +56,10 @@ pub fn diagnose() -> Command {
                         "Scan a sample file or directory and report per-rule \
                          timing alongside the static findings. With \
                          --output-format=json the output becomes a single \
-                         object with the keys `patterns` (the usual array) \
-                         and `slowest_rules`. Requires a build with \
-                         profiling support",
+                         object with the keys `patterns` (the usual array), \
+                         `slowest_rules` and `skipped_samples`. Samples that \
+                         can't be read or scanned are reported on stderr and \
+                         skipped. Requires a build with profiling support",
                     )
                     .value_parser(clap::value_parser!(PathBuf)),
             ],
@@ -122,6 +123,7 @@ pub fn exec_diagnose(
         .get_many::<(Option<String>, PathBuf)>("[NAMESPACE:]RULES_PATH")
         .unwrap();
     let all_patterns = args.get_flag("all-patterns");
+    let ignore_invalid_rules = args.get_flag("ignore-invalid-rules");
 
     if args.contains_id("scan") && !cfg!(feature = "rules-profiling") {
         bail!(
@@ -149,14 +151,16 @@ pub fn exec_diagnose(
 
         w.walk(
             |file_path| {
-                let content =
-                    fs::read_to_string(file_path).with_context(|| {
-                        format!("can not read `{}`", file_path.display())
-                    })?;
+                // Read as bytes, like `compile_rules`: a file that is not
+                // valid UTF-8 becomes a compile error (which
+                // `--ignore-invalid-rules` can skip) instead of a read error.
+                let content = fs::read(file_path).with_context(|| {
+                    format!("can not read `{}`", file_path.display())
+                })?;
 
                 let origin = file_path.to_string_lossy().into_owned();
 
-                let src = SourceCode::from(content.as_bytes())
+                let src = SourceCode::from(content.as_slice())
                     .with_origin(origin.as_str());
 
                 if args.get_flag("path-as-namespace") {
@@ -165,7 +169,11 @@ pub fn exec_diagnose(
 
                 let _ = compiler.add_source(src);
 
-                resolver.add(origin, content);
+                // Only valid UTF-8 text can be used to locate spans; for any
+                // other file the location is reported without line/column.
+                if let Ok(text) = String::from_utf8(content) {
+                    resolver.add(origin, text);
+                }
 
                 Ok(())
             },
@@ -177,7 +185,10 @@ pub fn exec_diagnose(
         eprintln!("{error}");
     }
 
-    if !compiler.errors().is_empty() {
+    // Same contract as `compile_rules`: without `--ignore-invalid-rules` any
+    // compilation error is fatal; with it, the rules that compiled correctly
+    // are diagnosed (the errors are still reported above).
+    if !compiler.errors().is_empty() && !ignore_invalid_rules {
         bail!("{} error(s) found", compiler.errors().len());
     }
 
@@ -197,8 +208,9 @@ pub fn exec_diagnose(
         if let Some(sample_path) = args.get_one::<PathBuf>("scan") {
             // With `--scan` the output is a single JSON object, so it
             // remains valid JSON when per-rule timing is included.
-            let timings = scan_sample(compiler, sample_path)?;
-            let slowest_rules: Vec<serde_json::Value> = timings
+            let sample_scan = scan_sample(compiler, sample_path)?;
+            let slowest_rules: Vec<serde_json::Value> = sample_scan
+                .timings
                 .iter()
                 .map(|t| {
                     serde_json::json!({
@@ -214,6 +226,7 @@ pub fn exec_diagnose(
             print_json_value(&serde_json::json!({
                 "patterns": entries,
                 "slowest_rules": slowest_rules,
+                "skipped_samples": sample_scan.skipped,
             }));
             return Ok(());
         }
@@ -231,8 +244,15 @@ pub fn exec_diagnose(
 
         #[cfg(feature = "rules-profiling")]
         if let Some(sample_path) = args.get_one::<PathBuf>("scan") {
-            let timings = scan_sample(compiler, sample_path)?;
-            print_scan_text(sample_path, &timings, &diags);
+            let sample_scan = scan_sample(compiler, sample_path)?;
+            print_scan_text(sample_path, &sample_scan.timings, &diags);
+            if sample_scan.skipped > 0 {
+                println!(
+                    "{} sample file(s) skipped because they could not be \
+                     read or scanned (see warnings above)",
+                    sample_scan.skipped
+                );
+            }
         }
     }
 
@@ -565,16 +585,37 @@ fn slow_idents<'a>(
     idents
 }
 
+/// Result of scanning the `--scan` samples.
+#[cfg(feature = "rules-profiling")]
+struct SampleScan {
+    /// The (up to 20) slowest rules above the profiler's 100ms threshold.
+    timings: Vec<RuleTiming>,
+    /// Sample files that could not be read or failed to scan. Each one was
+    /// reported on stderr and is not fully reflected in `timings`.
+    skipped: usize,
+}
+
 /// Scans `sample_path` with the compiled rules and returns the (up to 20)
 /// slowest rules. Only rules above the profiler's 100ms cumulative
 /// threshold are returned.
+///
+/// A sample that can't be read or fails to scan is reported on stderr and
+/// skipped, so one bad file doesn't discard the timings of the others. It is
+/// an error if `sample_path` itself can't be opened, or if no sample could be
+/// scanned at all.
 #[cfg(feature = "rules-profiling")]
 fn scan_sample(
     compiler: yara_x::Compiler,
     sample_path: &Path,
-) -> anyhow::Result<Vec<RuleTiming>> {
+) -> anyhow::Result<SampleScan> {
+    sample_path.metadata().with_context(|| {
+        format!("can't open `{}`", sample_path.display())
+    })?;
+
     let rules = compiler.build();
     let mut scanner = yara_x::Scanner::new(&rules);
+    let mut scanned = 0_usize;
+    let mut skipped = 0_usize;
 
     let w = Walker::path(sample_path);
     w.walk(
@@ -582,13 +623,28 @@ fn scan_sample(
             let data = fs::read(file_path).with_context(|| {
                 format!("can not read `{}`", file_path.display())
             })?;
-            let _ = scanner.scan(&data);
+            scanner.scan(&data).with_context(|| {
+                format!("error scanning `{}`", file_path.display())
+            })?;
+            scanned += 1;
             Ok(())
         },
-        Err,
+        |err| {
+            eprintln!("{} {:#}", "warning:".paint(Red).bold(), err);
+            skipped += 1;
+            Ok(())
+        },
     )?;
 
-    Ok(scanner
+    if scanned == 0 && skipped > 0 {
+        bail!(
+            "none of the {} sample file(s) in `{}` could be scanned",
+            skipped,
+            sample_path.display()
+        );
+    }
+
+    let timings = scanner
         .slowest_rules(20)
         .into_iter()
         .map(|p| RuleTiming {
@@ -597,7 +653,9 @@ fn scan_sample(
             condition: p.condition_exec_time,
             patterns: p.pattern_matching_time,
         })
-        .collect())
+        .collect();
+
+    Ok(SampleScan { timings, skipped })
 }
 
 #[cfg(feature = "rules-profiling")]
