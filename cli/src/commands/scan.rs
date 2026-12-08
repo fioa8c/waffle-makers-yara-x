@@ -258,6 +258,24 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
         );
     }
 
+    // Glob filters are applied only while walking a directory, so reject the
+    // cases where they would otherwise be silently ignored.
+    if filters.is_some() {
+        if scan_list {
+            bail!(
+                "can't use '{}' together with '{}'",
+                Paint::bold("--filter"),
+                Paint::bold("--scan-list")
+            );
+        }
+        if !target_excluded && target_path.is_file() {
+            bail!(
+                "can't use '{}' when <TARGET_PATH> is a file",
+                Paint::bold("--filter")
+            );
+        }
+    }
+
     let rules = if compiled_rules {
         if rules_path.len() > 1 {
             bail!(

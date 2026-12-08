@@ -392,6 +392,77 @@ fn recursive() {
 }
 
 #[test]
+fn filter() {
+    let rules_dir = TempDir::new().unwrap();
+    let rules_file = rules_dir.child("rules.yar");
+    rules_file.write_str("rule always_true { condition: true }").unwrap();
+
+    let target_dir = TempDir::new().unwrap();
+    for name in ["a.exe", "b.dll", "c.txt", "sub/d.exe"] {
+        target_dir.child(name).write_str("x").unwrap();
+    }
+
+    Command::new(cargo_bin!("yr"))
+        .arg("scan")
+        .arg("--recursive")
+        .arg("--filter")
+        .arg("**/*.exe")
+        .arg(rules_file.path())
+        .arg(target_dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a.exe"))
+        .stdout(predicate::str::contains("d.exe"))
+        .stdout(predicate::str::contains("b.dll").not())
+        .stdout(predicate::str::contains("c.txt").not());
+
+    // Files matching any of the patterns are scanned.
+    Command::new(cargo_bin!("yr"))
+        .arg("scan")
+        .arg("--filter")
+        .arg("*.exe")
+        .arg("--filter")
+        .arg("*.dll")
+        .arg(rules_file.path())
+        .arg(target_dir.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("a.exe"))
+        .stdout(predicate::str::contains("b.dll"))
+        .stdout(predicate::str::contains("c.txt").not());
+}
+
+#[test]
+fn filter_rejects_file_target() {
+    Command::new(cargo_bin!("yr"))
+        .arg("scan")
+        .arg("--filter")
+        .arg("**/*.exe")
+        .arg("src/tests/testdata/foo.yar")
+        .arg("src/tests/testdata/dummy.file")
+        .assert()
+        .failure()
+        .code(1)
+        .stderr("error: can't use '--filter' when <TARGET_PATH> is a file\n");
+}
+
+#[test]
+fn filter_rejects_scan_list() {
+    Command::new(cargo_bin!("yr"))
+        .arg("scan")
+        .arg("--scan-list")
+        .arg("--filter")
+        .arg("**/*.exe")
+        .arg("src/tests/testdata/foo.yar")
+        .arg("-")
+        .write_stdin("src/tests/testdata/dummy.file")
+        .assert()
+        .failure()
+        .code(1)
+        .stderr("error: can't use '--filter' together with '--scan-list'\n");
+}
+
+#[test]
 fn compiled_rules() {
     Command::new(cargo_bin!("yr"))
         .arg("scan")

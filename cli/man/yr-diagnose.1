@@ -76,7 +76,7 @@ Use file path as rule namespace
 Use a more relaxed syntax check while parsing regular expressions
 .TP
 \fB\-\-scan\fR \fI<SAMPLE_PATH>\fR
-Scan a sample file or directory and report per\-rule timing alongside the static findings. With \-\-output\-format=json the output becomes a single object with the keys `patterns` (the usual array) and `slowest_rules`. Requires a build with profiling support
+Scan a sample file or directory and report per\-rule timing alongside the static findings. With \-\-output\-format=json the output becomes a single object with the keys `patterns` (the usual array), `slowest_rules` and `skipped_samples`. Samples that can\*(Aqt be read or scanned are reported on stderr and skipped. Requires a build with profiling support
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help (see a summary with \*(Aq\-h\*(Aq)

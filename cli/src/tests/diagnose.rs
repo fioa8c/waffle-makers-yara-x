@@ -78,6 +78,42 @@ fn diagnose_fails_on_compile_error() {
         .failure();
 }
 
+/// With `--ignore-invalid-rules`, a broken file (including one that is not
+/// valid UTF-8) is reported but the valid rules are still diagnosed.
+#[test]
+fn diagnose_ignore_invalid_rules_keeps_valid_rules() {
+    let temp_dir = TempDir::new().unwrap();
+    temp_dir
+        .child("good.yar")
+        .write_str(
+            r#"rule slow_rule { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+        )
+        .unwrap();
+    temp_dir.child("broken.yar").write_str("rule broken {").unwrap();
+    temp_dir
+        .child("binary.yar")
+        .write_binary(b"rule bin { condition: \xff\xfe true }")
+        .unwrap();
+
+    // Without the flag any error is fatal.
+    Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg(temp_dir.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("error(s) found"));
+
+    Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg("--ignore-invalid-rules")
+        .arg(temp_dir.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("error"))
+        .stdout(predicate::str::contains("slow_rule"))
+        .stdout(predicate::str::contains("SLOW"));
+}
+
 #[test]
 fn diagnose_json_output() {
     let temp_dir = TempDir::new().unwrap();
@@ -213,6 +249,7 @@ fn diagnose_scan_json_output_is_a_single_object() {
     let patterns = parsed["patterns"].as_array().unwrap();
     assert_eq!(patterns.len(), 1);
     assert_eq!(patterns[0]["rule"], "slow_rule");
+    assert_eq!(parsed["skipped_samples"], 0);
     // Only rules above the profiler's 100ms threshold are listed, so the
     // array can legitimately be empty on a fast host.
     for rule in parsed["slowest_rules"].as_array().unwrap() {
@@ -257,4 +294,100 @@ fn diagnose_scan_reports_rule_timing() {
                 .or(predicate::str::contains("100ms profiling threshold")),
         )
         .stdout(predicate::str::contains("slow_rule"));
+}
+
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn diagnose_scan_fails_on_missing_sample_path() {
+    let temp_dir = TempDir::new().unwrap();
+    let rules_file = temp_dir.child("rules.yar");
+    rules_file
+        .write_str(
+            r#"rule slow_rule { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+        )
+        .unwrap();
+
+    Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg("--scan")
+        .arg(temp_dir.child("does-not-exist").path())
+        .arg(rules_file.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("can't open"));
+}
+
+/// An unreadable sample is reported and skipped; the remaining samples are
+/// still scanned and the output stays valid JSON.
+#[cfg(all(feature = "rules-profiling", unix))]
+#[test]
+fn diagnose_scan_skips_unreadable_sample() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp_dir = TempDir::new().unwrap();
+    let rules_file = temp_dir.child("rules.yar");
+    rules_file
+        .write_str(
+            r#"rule slow_rule { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+        )
+        .unwrap();
+    let samples = temp_dir.child("samples");
+    samples.create_dir_all().unwrap();
+    samples.child("good.bin").write_str("The quick brown fox").unwrap();
+    let locked = samples.child("locked.bin");
+    locked.write_str("The lazy dog").unwrap();
+    std::fs::set_permissions(
+        locked.path(),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+
+    // Permissions don't apply to root; nothing to test in that case.
+    if std::fs::read(locked.path()).is_ok() {
+        return;
+    }
+
+    let output = Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg("--output-format=json")
+        .arg("--scan")
+        .arg(samples.path())
+        .arg(rules_file.path())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("locked.bin"))
+        .get_output()
+        .stdout
+        .clone();
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output).expect("output is valid JSON");
+    assert_eq!(parsed["skipped_samples"], 1);
+    assert_eq!(parsed["patterns"].as_array().unwrap().len(), 1);
+
+    Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg("--scan")
+        .arg(samples.path())
+        .arg(rules_file.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("1 sample file(s) skipped"));
+
+    // When no sample at all can be scanned the command fails.
+    std::fs::remove_file(samples.child("good.bin").path()).unwrap();
+    Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg("--scan")
+        .arg(samples.path())
+        .arg(rules_file.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("could be scanned"));
+
+    std::fs::set_permissions(
+        locked.path(),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
 }
