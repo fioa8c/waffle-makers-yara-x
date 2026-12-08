@@ -17,6 +17,10 @@ pub(crate) mod hir_analysis;
 
 use yara_x_parser::Span;
 
+use crate::compiler::report::ReportBuilder;
+use crate::re::RegexpAtom;
+use crate::re::hir::Hir;
+
 /// Maximum number of sample atoms stored in [`AtomStats::samples`].
 pub const MAX_SAMPLE_ATOMS: usize = 8;
 
@@ -181,6 +185,128 @@ pub enum Culprit {
         /// Length of the fixed literal region in bytes.
         len: usize,
     },
+}
+
+/// Collects [`PatternDiagnostics`] while rules are compiled.
+///
+/// The compiler owns one `Collector` and calls into it from a few places.
+/// Every method is a no-op while collection is disabled, so callers don't
+/// need to check. Keeping the state and the record-building logic here
+/// leaves upstream's `compiler/mod.rs` with one field and a few one-line
+/// calls.
+#[derive(Default)]
+pub(crate) struct Collector {
+    enabled: bool,
+    records: Vec<PatternDiagnostics>,
+    /// Rule name and pattern identifier of the pattern being compiled.
+    current: Option<(String, String)>,
+}
+
+impl Collector {
+    pub fn set_enabled(&mut self, yes: bool) {
+        self.enabled = yes;
+    }
+
+    pub fn records(&self) -> &[PatternDiagnostics] {
+        &self.records
+    }
+
+    /// Returns a position to pass to [`Collector::rollback`].
+    pub fn checkpoint(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Discards the records added after `checkpoint`, when the compiler
+    /// rolls back a rule that failed to compile.
+    pub fn rollback(&mut self, checkpoint: usize) {
+        self.records.truncate(checkpoint);
+    }
+
+    /// Marks the start of the compilation of `pattern_ident` in `rule_name`.
+    /// Records produced by [`Collector::record_regexp`] are attributed to it.
+    pub fn begin_pattern(&mut self, rule_name: &str, pattern_ident: &str) {
+        if self.enabled {
+            self.current =
+                Some((rule_name.to_string(), pattern_ident.to_string()));
+        }
+    }
+
+    /// Marks the end of the compilation of a rule's patterns.
+    pub fn end_patterns(&mut self) {
+        self.current = None;
+    }
+
+    /// Records a pattern flagged by the common-byte-repetition check, which
+    /// runs before atom extraction.
+    pub fn record_common_byte_repetition(
+        &mut self,
+        rule_name: &str,
+        pattern_ident: &str,
+        span: &Span,
+        report_builder: &ReportBuilder,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.records.push(PatternDiagnostics {
+            rule_name: rule_name.to_string(),
+            pattern_ident: pattern_ident.to_string(),
+            span: span.clone(),
+            origin: report_builder.get_current_origin(),
+            slow_reason: Some(SlowReason::CommonByteRepetition),
+            atom_stats: None,
+            culprits: Vec::new(),
+        });
+    }
+
+    /// Records the regexp or hex pattern segment that is being compiled,
+    /// with the atoms extracted from it.
+    pub fn record_regexp(
+        &mut self,
+        hir: &Hir,
+        re_atoms: &[RegexpAtom],
+        slow_reason: Option<&SlowReason>,
+        span: &Span,
+        report_builder: &ReportBuilder,
+    ) {
+        if !self.enabled {
+            return;
+        }
+
+        let (rule_name, pattern_ident) =
+            self.current.clone().unwrap_or_default();
+
+        let mut min_len = usize::MAX;
+        let mut max_len = 0_usize;
+        let mut exact_count = 0_usize;
+        let mut samples = Vec::new();
+        for re_atom in re_atoms {
+            min_len = min_len.min(re_atom.atom.len());
+            max_len = max_len.max(re_atom.atom.len());
+            if re_atom.atom.is_exact() {
+                exact_count += 1;
+            }
+            if samples.len() < MAX_SAMPLE_ATOMS {
+                samples.push(re_atom.atom.as_ref().to_vec());
+            }
+        }
+
+        self.records.push(PatternDiagnostics {
+            rule_name,
+            pattern_ident,
+            span: span.clone(),
+            origin: report_builder.get_current_origin(),
+            slow_reason: slow_reason.cloned(),
+            atom_stats: Some(AtomStats {
+                count: re_atoms.len(),
+                min_len: if re_atoms.is_empty() { 0 } else { min_len },
+                max_len,
+                exact_count,
+                samples,
+            }),
+            culprits: hir_analysis::find_culprits(hir.inner()),
+        });
+    }
 }
 
 #[cfg(test)]
