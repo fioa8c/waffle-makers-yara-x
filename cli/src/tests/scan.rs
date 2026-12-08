@@ -664,13 +664,15 @@ rule slow_a {
         "small.bin path should appear under Slowest files"
     );
 
-    // The per-rule offender block depends on the rule crossing the 100ms
-    // cumulative threshold of `slowest_rules`, which is host dependent.
-    if let Some((_, rest)) = out.split_once("top offending files") {
-        let offenders = rest.split_once("Slowest files:").unwrap().0;
-        assert!(offenders.contains(&large_path));
-        assert!(offenders.contains(&small_path));
-    }
+    // Two scans of two million iterations each are far above the 100ms
+    // threshold (upstream's own profiling test relies on one million), so
+    // the rule and its offender block are always printed.
+    let (_, rest) = out
+        .split_once("top offending files")
+        .expect("slow_a must be listed with its offending files");
+    let offenders = rest.split_once("Slowest files:").unwrap().0;
+    assert!(offenders.contains(&large_path));
+    assert!(offenders.contains(&small_path));
 }
 
 #[test]

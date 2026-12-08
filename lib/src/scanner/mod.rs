@@ -2,6 +2,7 @@
 
 The scanner takes the rules produces by the compiler and scans data with them.
 */
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::fs;
@@ -159,7 +160,8 @@ pub struct ProfilingData<'r> {
     /// Time spent matching the rule's patterns.
     pub pattern_matching_time: Duration,
     /// Up to 10 scans where this rule consumed the most time, sorted
-    /// descending by `time`.
+    /// descending by `time`. Empty unless [`Scanner::per_file_profiling`]
+    /// is enabled.
     pub top_offenders: Vec<FileTime>,
 }
 
@@ -417,10 +419,6 @@ impl<'r> Scanner<'r> {
         &'a mut self,
         data: &'a [u8],
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
-        #[cfg(feature = "rules-profiling")]
-        {
-            self.ctx.get_mut().current_label = None;
-        }
         let mut data = data;
         if let Some(max) = self.max_scan_size
             && data.len() > max
@@ -438,26 +436,15 @@ impl<'r> Scanner<'r> {
     where
         P: AsRef<Path>,
     {
-        let target_path = target.as_ref();
-        #[cfg(feature = "rules-profiling")]
-        {
-            let label = target_path.to_string_lossy().into_owned();
-            self.ctx.get_mut().current_label = Some(label);
-        }
-        let data = self.load_file(target_path)?;
-        self.scan_impl(data, None)
+        self.scan_file_impl(target.as_ref(), None)
     }
 
     /// Like [`Scanner::scan`], but allows to specify additional scan options.
     pub fn scan_with_options<'a, 'opts>(
         &'a mut self,
         data: &'a [u8],
-        #[allow(unused_mut)] mut options: ScanOptions<'opts>,
+        options: ScanOptions<'opts>,
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
-        #[cfg(feature = "rules-profiling")]
-        {
-            self.ctx.get_mut().current_label = options.label.take();
-        }
         let mut data = data;
         if let Some(max) = self.max_scan_size
             && data.len() > max
@@ -472,23 +459,12 @@ impl<'r> Scanner<'r> {
     pub fn scan_file_with_options<'opts, P>(
         &mut self,
         target: P,
-        #[allow(unused_mut)] mut options: ScanOptions<'opts>,
+        options: ScanOptions<'opts>,
     ) -> Result<ScanResults<'_, 'r>, ScanError>
     where
         P: AsRef<Path>,
     {
-        let target_path = target.as_ref();
-        #[cfg(feature = "rules-profiling")]
-        {
-            // For file scans, the path always wins over any explicit label
-            // in `options`. We still drain `options.label` so it doesn't
-            // leak into the next scan if the same options were reused.
-            let _ = options.label.take();
-            let label = target_path.to_string_lossy().into_owned();
-            self.ctx.get_mut().current_label = Some(label);
-        }
-        let data = self.load_file(target_path)?;
-        self.scan_impl(data, Some(options))
+        self.scan_file_impl(target.as_ref(), Some(options))
     }
 
     /// Sets the value of a global variable.
@@ -624,18 +600,53 @@ impl<'r> Scanner<'r> {
         self.ctx.get().slowest_rules(n)
     }
 
+    /// Returns profiling data for every rule, in the order the rules were
+    /// compiled, without the 100ms threshold and sorting that
+    /// [`Scanner::slowest_rules`] applies.
+    ///
+    /// Use it to merge profiling data from several scanners built from the
+    /// same [`Rules`]: their entries line up by index. Apply any threshold
+    /// to the merged totals, so a rule that is fast in each scanner but slow
+    /// overall isn't dropped.
+    #[cfg(feature = "rules-profiling")]
+    pub fn rule_times(&self) -> Vec<ProfilingData<'_>> {
+        self.ctx.get().rule_times()
+    }
+
+    /// Turns per-file profiling on or off. Disabled by default.
+    ///
+    /// When enabled, each labeled scan (a `scan_file*` call, or a scan with
+    /// [`ScanOptions::label`]) is charged to its label, which feeds
+    /// [`Scanner::slowest_files`] and the `top_offenders` of
+    /// [`Scanner::slowest_rules`]. This walks every rule and pattern after
+    /// each scan, so leave it off unless you read those results. Scans made
+    /// while it was off are never attributed, and turning it off keeps what
+    /// was already recorded. The cumulative per-rule times reported by
+    /// [`Scanner::slowest_rules`] are collected either way.
+    #[cfg(feature = "rules-profiling")]
+    pub fn per_file_profiling(&mut self, yes: bool) -> &mut Self {
+        let ctx = self.ctx.get_mut();
+        ctx.profile.set_enabled(
+            yes,
+            &ctx.time_spent_in_rule,
+            &ctx.time_spent_in_pattern,
+        );
+        self
+    }
+
     /// Returns up to `n` labeled scans with the longest duration. Each entry
     /// is the wall-clock duration of a single labeled scan (rule evaluation,
     /// pattern search and module parsing), not a sum of per-rule times. For
     /// `scan_file*` it excludes the time spent reading or mapping the file.
-    /// Useful for identifying pathological input files.
+    /// Useful for identifying pathological input files. Empty unless
+    /// [`Scanner::per_file_profiling`] is enabled.
     ///
     /// Scans done through the block scanner are not attributed. Like
     /// [`Scanner::slowest_rules`], the data is cumulative across scans; use
     /// [`Scanner::clear_profiling_data`] to reset.
     #[cfg(feature = "rules-profiling")]
     pub fn slowest_files(&self, n: usize) -> Vec<FileTime> {
-        self.ctx.get().slowest_files(n)
+        self.ctx.get().profile.slowest_files(n)
     }
 
     /// Clears all accumulated profiling data.
@@ -847,11 +858,39 @@ impl<'r> Scanner<'r> {
         Ok(())
     }
 
+    /// Scans the file at `path`. With `rules-profiling`, the scan is labeled
+    /// with the path, which takes precedence over any label in `options`.
+    fn scan_file_impl<'a, 'opts>(
+        &'a mut self,
+        path: &Path,
+        options: Option<ScanOptions<'opts>>,
+    ) -> Result<ScanResults<'a, 'r>, ScanError> {
+        let data = self.load_file(path)?;
+        // Borrowed, so this costs nothing unless the path isn't UTF-8.
+        let label = Some(path.to_string_lossy());
+        self.scan_labeled(data, options, label)
+    }
+
     fn scan_impl<'a, 'opts>(
         &'a mut self,
         data: ScannedData<'a>,
         options: Option<ScanOptions<'opts>>,
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
+        self.scan_labeled(data, options, None)
+    }
+
+    /// Runs the scan and, with `rules-profiling`, charges its time to
+    /// `label`, or to the label in `options` when `label` is `None`.
+    fn scan_labeled<'a, 'opts>(
+        &'a mut self,
+        data: ScannedData<'a>,
+        #[allow(unused_mut)] mut options: Option<ScanOptions<'opts>>,
+        #[allow(unused_variables)] label: Option<Cow<'_, str>>,
+    ) -> Result<ScanResults<'a, 'r>, ScanError> {
+        #[cfg(feature = "rules-profiling")]
+        let label = label.or_else(|| {
+            options.as_mut().and_then(|opts| opts.label.take()).map(Cow::Owned)
+        });
         #[cfg(feature = "rules-profiling")]
         let scan_start = self.ctx.get().clock.raw();
 
@@ -862,7 +901,13 @@ impl<'r> Scanner<'r> {
             let ctx = self.ctx.get_mut();
             let scan_nanos =
                 ctx.clock.delta_as_nanos(scan_start, ctx.clock.raw());
-            ctx.record_scan_attribution(scan_nanos);
+            ctx.profile.record(
+                ctx.compiled_rules.rules(),
+                &ctx.time_spent_in_rule,
+                &ctx.time_spent_in_pattern,
+                label.as_deref(),
+                scan_nanos,
+            );
         }
 
         inner_result?;

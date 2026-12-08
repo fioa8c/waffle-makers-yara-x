@@ -17,6 +17,11 @@ pub(crate) mod hir_analysis;
 
 use yara_x_parser::Span;
 
+use crate::compiler::PatternId;
+use crate::compiler::report::ReportBuilder;
+use crate::re::RegexpAtom;
+use crate::re::hir::Hir;
+
 /// Maximum number of sample atoms stored in [`AtomStats::samples`].
 pub const MAX_SAMPLE_ATOMS: usize = 8;
 
@@ -25,11 +30,17 @@ pub const MAX_SAMPLE_ATOMS: usize = 8;
 /// Hex patterns with large gaps (e.g. `{ 01 02 03 [0-2000] 04 05 06 }`) are
 /// split into chained segments before compilation; each segment produces its
 /// own record with the same `rule_name`/`pattern_ident`/`span`.
+///
+/// When several rules declare the same pattern, it is compiled once, but
+/// each declaration gets its own records, so `(namespace, rule_name)` always
+/// names a rule that uses the pattern.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct PatternDiagnostics {
-    /// Name of the rule the pattern belongs to. Patterns are deduplicated
-    /// across rules; a shared pattern is attributed to the first rule that
-    /// declared it.
+    /// Namespace of the rule the pattern belongs to (`default` unless the
+    /// rules were added with [`crate::Compiler::new_namespace`]).
+    pub namespace: String,
+    /// Name of the rule the pattern belongs to.
     pub rule_name: String,
     /// Pattern identifier, e.g. `$a`.
     pub pattern_ident: String,
@@ -183,6 +194,251 @@ pub enum Culprit {
     },
 }
 
+/// Collects [`PatternDiagnostics`] while rules are compiled.
+///
+/// The compiler owns one `Collector` and calls into it from a few places.
+/// Every method is a no-op while collection is disabled, so callers don't
+/// need to check. Keeping the state and the record-building logic here
+/// leaves upstream's `compiler/mod.rs` with one field and a few one-line
+/// calls.
+///
+/// Patterns are deduplicated: when a rule declares a pattern that an earlier
+/// rule (or the same rule) already declared, the compiler reuses the
+/// compiled pattern and doesn't compile it again. The collector gives that
+/// declaration its own copies of the original records, so every rule that
+/// uses a slow pattern is reported as using it.
+#[derive(Default)]
+pub(crate) struct Collector {
+    enabled: bool,
+    records: Vec<PatternDiagnostics>,
+    /// For each entry in `records`, the pattern it was compiled from. `None`
+    /// for copies made for a reused pattern and for common-byte-repetition
+    /// records, so only original records are copied.
+    record_ids: Vec<Option<PatternId>>,
+    /// Namespace and name of the rule whose patterns are being declared.
+    current_rule: (String, String),
+    /// Patterns declared by the rule being compiled, in order.
+    declared: Vec<Declared>,
+    /// Pattern being compiled, as an index into `declared`.
+    current_pattern: Option<usize>,
+}
+
+/// A pattern declared by the rule being compiled.
+struct Declared {
+    pattern_id: PatternId,
+    ident: String,
+    span: Span,
+    /// Whether this declaration was compiled in this rule. If not, it
+    /// reuses a pattern compiled earlier.
+    compiled: bool,
+}
+
+impl Collector {
+    pub fn set_enabled(&mut self, yes: bool) {
+        self.enabled = yes;
+    }
+
+    pub fn records(&self) -> &[PatternDiagnostics] {
+        &self.records
+    }
+
+    /// Returns a position to pass to [`Collector::rollback`].
+    pub fn checkpoint(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Discards the records added after `checkpoint`, and the state of the
+    /// rule being compiled, when the compiler rolls back a rule that failed
+    /// to compile.
+    pub fn rollback(&mut self, checkpoint: usize) {
+        self.records.truncate(checkpoint);
+        self.record_ids.truncate(checkpoint);
+        self.declared.clear();
+        self.current_pattern = None;
+    }
+
+    /// Notes that rule `rule_name` in `namespace` declares `pattern_ident`,
+    /// which got `pattern_id`. Called for every pattern of the rule, whether
+    /// the pattern is new or reuses an earlier one.
+    pub fn declare_pattern(
+        &mut self,
+        namespace: Option<&str>,
+        rule_name: &str,
+        pattern_id: PatternId,
+        pattern_ident: &str,
+        span: &Span,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        if self.declared.is_empty() {
+            self.current_rule = (
+                namespace.unwrap_or_default().to_string(),
+                rule_name.to_string(),
+            );
+        }
+        self.declared.push(Declared {
+            pattern_id,
+            ident: pattern_ident.to_string(),
+            span: span.clone(),
+            compiled: false,
+        });
+    }
+
+    /// Marks the start of the compilation of the declared pattern
+    /// `pattern_ident` with `pattern_id`. Records produced by
+    /// [`Collector::record_regexp`] are attributed to it.
+    pub fn begin_pattern(
+        &mut self,
+        pattern_id: PatternId,
+        pattern_ident: &str,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.current_pattern = self.declared.iter().position(|d| {
+            d.pattern_id == pattern_id && d.ident == pattern_ident
+        });
+        if let Some(idx) = self.current_pattern {
+            self.declared[idx].compiled = true;
+        }
+    }
+
+    /// Marks the end of the compilation of a rule's patterns. Every declared
+    /// pattern that reused an earlier one gets copies of that pattern's
+    /// records, attributed to this rule and declaration.
+    pub fn end_patterns(&mut self, report_builder: &ReportBuilder) {
+        self.current_pattern = None;
+        if !self.enabled || self.declared.iter().all(|d| d.compiled) {
+            self.declared.clear();
+            return;
+        }
+
+        let origin = report_builder.get_current_origin();
+        let (namespace, rule_name) = &self.current_rule;
+        let mut copies = Vec::new();
+
+        for declared in self.declared.iter().filter(|d| !d.compiled) {
+            for (record, id) in self.records.iter().zip(&self.record_ids) {
+                if *id == Some(declared.pattern_id) {
+                    let mut copy = record.clone();
+                    copy.namespace.clone_from(namespace);
+                    copy.rule_name.clone_from(rule_name);
+                    copy.pattern_ident.clone_from(&declared.ident);
+                    copy.span = declared.span.clone();
+                    copy.origin.clone_from(&origin);
+                    copies.push(copy);
+                }
+            }
+        }
+
+        self.record_ids.extend(copies.iter().map(|_| None));
+        self.records.extend(copies);
+        self.declared.clear();
+    }
+
+    /// Records a pattern flagged by the common-byte-repetition check, which
+    /// runs before atom extraction. This check runs for every pattern of
+    /// every rule, reused or not.
+    pub fn record_common_byte_repetition(
+        &mut self,
+        namespace: Option<&str>,
+        rule_name: &str,
+        pattern_ident: &str,
+        span: &Span,
+        report_builder: &ReportBuilder,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        self.record_ids.push(None);
+        self.records.push(PatternDiagnostics {
+            namespace: namespace.unwrap_or_default().to_string(),
+            rule_name: rule_name.to_string(),
+            pattern_ident: pattern_ident.to_string(),
+            span: span.clone(),
+            origin: report_builder.get_current_origin(),
+            slow_reason: Some(SlowReason::CommonByteRepetition),
+            atom_stats: None,
+            culprits: Vec::new(),
+        });
+    }
+
+    /// Records the regexp or hex pattern segment that is being compiled,
+    /// with the atoms extracted from it.
+    ///
+    /// `slow_pattern` is the verdict of upstream's own slow-pattern check in
+    /// `Compiler::c_regexp`. [`SlowReason::from_atom_sizes`] mirrors that
+    /// check to explain the verdict; in debug builds (and so in every test
+    /// run) a disagreement panics, which flags an upstream change to the
+    /// thresholds that this module must follow.
+    pub fn record_regexp(
+        &mut self,
+        hir: &Hir,
+        re_atoms: &[RegexpAtom],
+        slow_pattern: bool,
+        span: &Span,
+        report_builder: &ReportBuilder,
+    ) {
+        let atom_sizes = || re_atoms.iter().map(|re_atom| re_atom.atom.len());
+
+        debug_assert_eq!(
+            SlowReason::from_atom_sizes(atom_sizes()).is_some(),
+            slow_pattern,
+            "SlowReason::from_atom_sizes disagrees with the slow-pattern \
+             check in Compiler::c_regexp; update it to match"
+        );
+
+        if !self.enabled {
+            return;
+        }
+
+        let slow_reason = SlowReason::from_atom_sizes(atom_sizes());
+
+        let Some(current) = self.current_pattern.map(|i| &self.declared[i])
+        else {
+            debug_assert!(false, "record_regexp called outside a pattern");
+            return;
+        };
+        let pattern_id = current.pattern_id;
+        let pattern_ident = current.ident.clone();
+        let (namespace, rule_name) = self.current_rule.clone();
+
+        let mut min_len = usize::MAX;
+        let mut max_len = 0_usize;
+        let mut exact_count = 0_usize;
+        let mut samples = Vec::new();
+        for re_atom in re_atoms {
+            min_len = min_len.min(re_atom.atom.len());
+            max_len = max_len.max(re_atom.atom.len());
+            if re_atom.atom.is_exact() {
+                exact_count += 1;
+            }
+            if samples.len() < MAX_SAMPLE_ATOMS {
+                samples.push(re_atom.atom.as_ref().to_vec());
+            }
+        }
+
+        self.record_ids.push(Some(pattern_id));
+        self.records.push(PatternDiagnostics {
+            namespace,
+            rule_name,
+            pattern_ident,
+            span: span.clone(),
+            origin: report_builder.get_current_origin(),
+            slow_reason,
+            atom_stats: Some(AtomStats {
+                count: re_atoms.len(),
+                min_len: if re_atoms.is_empty() { 0 } else { min_len },
+                max_len,
+                exact_count,
+                samples,
+            }),
+            culprits: hir_analysis::find_culprits(hir.inner()),
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Culprit;
@@ -309,15 +565,97 @@ mod tests {
     }
 
     #[test]
-    fn shared_pattern_recorded_once() {
+    fn shared_pattern_recorded_for_every_rule() {
         let diags = diagnostics_for(
             r#"
-            rule first { strings: $a = /abcd[0-9]efgh/ condition: $a }
-            rule second { strings: $a = /abcd[0-9]efgh/ condition: $a }
+            rule first { strings: $a = /[A-Za-z]{2,}/ condition: $a }
+            rule second { strings: $x = /[A-Za-z]{2,}/ condition: $x }
             "#,
         );
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].rule_name, "first");
+        // The pattern is compiled once, but each rule gets a record.
+        let users: Vec<_> = diags
+            .iter()
+            .map(|d| (d.rule_name.as_str(), d.pattern_ident.as_str()))
+            .collect();
+        assert_eq!(users, [("first", "$a"), ("second", "$x")]);
+        assert_eq!(diags[0].slow_reason, diags[1].slow_reason);
+        assert!(diags[1].slow_reason.is_some());
+        // The copy points at the second rule's own declaration.
+        assert!(diags[1].span.start() > diags[0].span.start());
+    }
+
+    #[test]
+    fn same_pattern_twice_in_one_rule() {
+        let diags = diagnostics_for(
+            r#"rule t {
+                 strings:
+                   $a = /[A-Za-z]{2,}/
+                   $b = /[A-Za-z]{2,}/
+                 condition: $a and $b
+               }"#,
+        );
+        let idents: Vec<_> =
+            diags.iter().map(|d| d.pattern_ident.as_str()).collect();
+        assert_eq!(idents, ["$a", "$b"]);
+    }
+
+    #[test]
+    fn records_namespace() {
+        let mut compiler = Compiler::new();
+        compiler.collect_pattern_diagnostics(true);
+        compiler
+            .add_source(
+                r#"rule t { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+            )
+            .unwrap();
+        compiler.new_namespace("other");
+        compiler
+            .add_source(
+                r#"rule t { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+            )
+            .unwrap();
+        let keys: Vec<_> = compiler
+            .pattern_diagnostics()
+            .iter()
+            .map(|d| (d.namespace.as_str(), d.rule_name.as_str()))
+            .collect();
+        assert_eq!(keys, [("default", "t"), ("other", "t")]);
+    }
+
+    #[test]
+    fn rolled_back_rule_leaves_no_records() {
+        let mut compiler = Compiler::new();
+        compiler.collect_pattern_diagnostics(true);
+        compiler.error_on_slow_pattern(true);
+        compiler
+            .add_source(
+                r#"rule ok { strings: $a = /abcd[0-9]efgh/ condition: $a }"#,
+            )
+            .unwrap();
+        // `bad` reuses `ok`'s pattern, then fails while compiling its own
+        // slow `$b`, after both were declared. It is rolled back, so neither
+        // its record for `$b` nor a copy for `$a` may survive.
+        assert!(
+            compiler
+                .add_source(
+                    r#"rule bad {
+                         strings: $a = /abcd[0-9]efgh/ $b = /[A-Za-z]{2,}/
+                         condition: $a and $b
+                       }"#
+                )
+                .is_err()
+        );
+        // A later rule that reuses the pattern gets its own copy, attributed
+        // to it rather than to the rolled-back rule.
+        compiler
+            .add_source(r#"rule later { strings: $x = /abcd[0-9]efgh/ condition: $x }"#)
+            .unwrap();
+        let keys: Vec<_> = compiler
+            .pattern_diagnostics()
+            .iter()
+            .map(|d| (d.rule_name.as_str(), d.pattern_ident.as_str()))
+            .collect();
+        assert_eq!(keys, [("ok", "$a"), ("later", "$x")]);
     }
 
     #[test]

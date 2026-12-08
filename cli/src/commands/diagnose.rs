@@ -219,7 +219,8 @@ pub fn exec_diagnose(
                         "total_time_ns": nanos(t.condition + t.patterns),
                         "condition_exec_time_ns": nanos(t.condition),
                         "pattern_matching_time_ns": nanos(t.patterns),
-                        "slow_patterns": slow_idents(&diags, &t.rule),
+                        "slow_patterns":
+                            slow_idents(&diags, &t.namespace, &t.rule),
                     })
                 })
                 .collect();
@@ -487,9 +488,15 @@ fn print_text(
             Some((line, col)) => format!("{file}:{line}:{col}"),
             None => file.to_string(),
         };
+        // Rules in the default namespace keep the plain `rule NAME` form.
+        let rule = if d.namespace == "default" {
+            d.rule_name.clone()
+        } else {
+            format!("{}:{}", d.namespace, d.rule_name)
+        };
         println!(
             "rule {} — {} is {}    {}",
-            d.rule_name.bold(),
+            rule.bold(),
             d.pattern_ident.bold(),
             status,
             position
@@ -524,6 +531,7 @@ fn json_entries(
             let loc = locate(resolver, d);
             let culprits = unique_culprits(d);
             serde_json::json!({
+                "namespace": d.namespace,
                 "rule": d.rule_name,
                 "pattern": d.pattern_ident,
                 "file": loc.file,
@@ -567,17 +575,22 @@ fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Identifiers of the statically-flagged slow patterns of `rule`.
-// TODO(namespace-join): PatternDiagnostics lacks a namespace field;
-// same-named rules in different namespaces may cross-attribute findings.
+/// Identifiers of the statically-flagged slow patterns of the rule `rule`
+/// in `namespace`. Patterns shared with other rules are included: the
+/// compiler records them for every rule that declares them.
 #[cfg(feature = "rules-profiling")]
 fn slow_idents<'a>(
     diags: &'a [PatternDiagnostics],
+    namespace: &str,
     rule: &str,
 ) -> Vec<&'a str> {
     let mut idents: Vec<&str> = diags
         .iter()
-        .filter(|d| d.rule_name == rule && d.slow_reason.is_some())
+        .filter(|d| {
+            d.namespace == namespace
+                && d.rule_name == rule
+                && d.slow_reason.is_some()
+        })
         .map(|d| d.pattern_ident.as_str())
         .collect();
     idents.sort_unstable();
@@ -689,7 +702,7 @@ fn print_scan_text(
              {:.2?}, patterns {:.2?})",
             t.namespace, t.rule, rule_time, pct, t.condition, t.patterns,
         );
-        let idents = slow_idents(diags, &t.rule);
+        let idents = slow_idents(diags, &t.namespace, &t.rule);
         if !idents.is_empty() {
             println!(
                 "  statically-flagged slow patterns in this rule: {} \
@@ -716,5 +729,35 @@ mod tests {
         assert_eq!(strip_flag_groups(r"\(?-u:x\)"), r"\(?-u:x\)");
         // Plain text untouched.
         assert_eq!(strip_flag_groups("abcd"), "abcd");
+    }
+
+    /// The `--scan` join matches on namespace and rule name, and finds
+    /// slow patterns that a rule shares with an earlier rule.
+    #[cfg(feature = "rules-profiling")]
+    #[test]
+    fn slow_idents_joins_on_namespace_and_rule() {
+        use super::slow_idents;
+
+        let mut compiler = yara_x::Compiler::new();
+        compiler.collect_pattern_diagnostics(true);
+        compiler
+            .add_source(
+                r#"rule same { strings: $slow = /[A-Za-z]{2,}/ condition: $slow }"#,
+            )
+            .unwrap();
+        compiler.new_namespace("other");
+        compiler
+            .add_source(
+                r#"rule same { strings: $ok = /abcd[0-9]efgh/ condition: $ok }
+                   rule reuse { strings: $s = /[A-Za-z]{2,}/ condition: $s }"#,
+            )
+            .unwrap();
+        let diags = compiler.pattern_diagnostics();
+
+        assert_eq!(slow_idents(diags, "default", "same"), ["$slow"]);
+        // Same rule name, other namespace: its pattern is healthy.
+        assert!(slow_idents(diags, "other", "same").is_empty());
+        // Shares the slow pattern compiled for `default:same`.
+        assert_eq!(slow_idents(diags, "other", "reuse"), ["$s"]);
     }
 }

@@ -1023,7 +1023,7 @@ fn rule_offenders(
     scanner: &Scanner,
     rule_idx: usize,
 ) -> Vec<crate::scanner::FileTime> {
-    scanner.ctx.get().top_offenders_per_rule[rule_idx].sorted_snapshot()
+    scanner.ctx.get().profile.top_offenders(rule_idx)
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1046,11 +1046,14 @@ fn scan_options_label_is_always_available() {
 #[cfg(feature = "rules-profiling")]
 #[test]
 fn rules_profiling_per_file_offenders() {
+    // A million iterations per scan, as in upstream's `rules_profiling`
+    // test, so the three scans together are far above the 100ms threshold
+    // of `slowest_rules` on any host.
     let rules = crate::compile(
         r#"
     rule slow {
       condition:
-        for any i in (0..200000) : (
+        for any i in (0..1000000) : (
            uint8(i % filesize) == 0xCC
         )
     }
@@ -1059,6 +1062,7 @@ fn rules_profiling_per_file_offenders() {
     .unwrap();
 
     let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
 
     // Three scans with distinct labels.
     let opts_a = crate::ScanOptions::new().label("fast");
@@ -1080,15 +1084,14 @@ fn rules_profiling_per_file_offenders() {
     assert!(offender_labels.contains(&"medium"));
     assert_sorted_descending(&offenders);
 
-    // `slowest_rules` hides rules under 100ms cumulative, so whether it
-    // returns the rule depends on the host. When it does, it must expose
-    // the same offenders.
+    // Both public accessors expose the same offenders.
     let slowest = scanner.slowest_rules(1);
-    if let Some(rule) = slowest.first() {
-        assert_eq!(rule.top_offenders.len(), offenders.len());
-        for (a, b) in rule.top_offenders.iter().zip(offenders.iter()) {
-            assert_eq!(a.label, b.label);
-        }
+    assert_eq!(slowest.len(), 1, "the rule must cross 100ms");
+    let rule_times = scanner.rule_times();
+    for top_offenders in
+        [&slowest[0].top_offenders, &rule_times[0].top_offenders]
+    {
+        assert_eq!(top_offenders, &offenders);
     }
 }
 
@@ -1106,6 +1109,7 @@ fn rules_profiling_slowest_files_are_wall_clock() {
     .unwrap();
 
     let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
     let opts = crate::ScanOptions::new().label("only");
     scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
 
@@ -1145,6 +1149,7 @@ fn rules_profiling_slowest_files() {
     .unwrap();
 
     let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
 
     for (label, sz) in [("tiny", 16), ("big", 4096), ("medium", 512)] {
         let opts = crate::ScanOptions::new().label(label);
@@ -1180,6 +1185,7 @@ fn rules_profiling_clear_resets_offenders() {
     .unwrap();
 
     let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
 
     let opts = crate::ScanOptions::new().label("before_clear");
     scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
@@ -1212,6 +1218,7 @@ fn rules_profiling_top_k_eviction() {
     .unwrap();
 
     let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
 
     // 25 scans with monotonically increasing buffer size.
     for i in 0..25u32 {
@@ -1254,6 +1261,7 @@ fn rules_profiling_unlabeled_scan_advances_baseline() {
     .unwrap();
 
     let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
 
     // Unlabeled scan first — no label, but baseline must still advance.
     scanner.scan(&vec![0u8; 4096]).unwrap();
@@ -1294,7 +1302,15 @@ fn rules_profiling_scan_file_auto_labels_with_path() {
     .unwrap();
 
     let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
     scanner.scan_file(&path).unwrap();
+    // The path also wins over an explicit label in the options.
+    scanner
+        .scan_file_with_options(
+            &path,
+            crate::ScanOptions::new().label("ignored_label"),
+        )
+        .unwrap();
 
     let offenders = rule_offenders(&scanner, 0);
     let files = scanner.slowest_files(10);
@@ -1303,6 +1319,115 @@ fn rules_profiling_scan_file_auto_labels_with_path() {
 
     assert!(offenders.iter().any(|f| f.label == expected));
     assert!(files.iter().any(|f| f.label == expected));
+    assert!(files.iter().all(|f| f.label != "ignored_label"));
+    assert!(offenders.iter().all(|f| f.label != "ignored_label"));
+}
+
+/// `rule_times` returns every rule, in compiled order and without the 100ms
+/// threshold, so results from several scanners can be merged by index.
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn rules_profiling_rule_times_covers_every_rule() {
+    let rules = crate::compile(
+        r#"
+    rule fast { condition: true }
+    rule slow {
+      condition:
+        for any i in (0..1000000) : (uint8(i) == 0xCC)
+    }
+    rule never_true { strings: $a = "zzzz" condition: $a }
+    "#,
+    )
+    .unwrap();
+
+    let mut scanners = [Scanner::new(&rules), Scanner::new(&rules)];
+    for scanner in scanners.iter_mut() {
+        scanner.scan(b"foobar").unwrap();
+    }
+
+    for scanner in &scanners {
+        let times = scanner.rule_times();
+        let names: Vec<_> = times.iter().map(|t| t.rule).collect();
+        assert_eq!(names, ["fast", "slow", "never_true"]);
+        assert!(times.iter().all(|t| t.namespace == "default"));
+
+        // Same totals as `slowest_rules` for the rules it reports.
+        for slow in scanner.slowest_rules(10) {
+            let t = times.iter().find(|t| t.rule == slow.rule).unwrap();
+            assert_eq!(t.condition_exec_time, slow.condition_exec_time);
+            assert_eq!(t.pattern_matching_time, slow.pattern_matching_time);
+        }
+    }
+
+    // `fast` is far below the threshold but still has an entry to merge.
+    assert!(scanners[0].slowest_rules(10).iter().all(|r| r.rule != "fast"));
+}
+
+#[cfg(feature = "rules-profiling")]
+const SLOW_RULE: &str = r#"
+    rule slow {
+      condition:
+        for any i in (0..100000) : (uint8(i % filesize) == 0xCC)
+    }
+    "#;
+
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn rules_profiling_per_file_disabled_by_default() {
+    let rules = crate::compile(SLOW_RULE).unwrap();
+    let mut scanner = Scanner::new(&rules);
+
+    let opts = crate::ScanOptions::new().label("labeled");
+    scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
+
+    // Nothing is attributed, and the per-rule heaps are never allocated.
+    assert!(scanner.slowest_files(10).is_empty());
+    assert!(rule_offenders(&scanner, 0).is_empty());
+    assert!(scanner.ctx.get().profile.top_offenders(0).is_empty());
+}
+
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn rules_profiling_enabling_later_skips_earlier_scans() {
+    let rules = crate::compile(SLOW_RULE).unwrap();
+    let mut scanner = Scanner::new(&rules);
+
+    // A labeled scan while disabled: its time must not leak into the first
+    // scan after enabling.
+    let opts = crate::ScanOptions::new().label("before");
+    scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
+    let before = scanner.ctx.get().time_spent_in_rule[0];
+    assert!(before > 0);
+
+    scanner.per_file_profiling(true);
+    // A tiny scan: far cheaper than the earlier 4096-byte one.
+    let opts = crate::ScanOptions::new().label("after");
+    scanner.scan_with_options(&[0u8; 1], opts).unwrap();
+
+    let offenders = rule_offenders(&scanner, 0);
+    assert_eq!(offenders.len(), 1);
+    assert_eq!(offenders[0].label, "after");
+    let after = scanner.ctx.get().time_spent_in_rule[0];
+    assert_eq!(offenders[0].time.as_nanos() as u64, after - before);
+}
+
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn rules_profiling_clear_keeps_per_file_enabled() {
+    let rules = crate::compile(SLOW_RULE).unwrap();
+    let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
+
+    let opts = crate::ScanOptions::new().label("first");
+    scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
+    scanner.clear_profiling_data();
+    assert!(scanner.slowest_files(10).is_empty());
+
+    let opts = crate::ScanOptions::new().label("second");
+    scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
+    let files = scanner.slowest_files(10);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].label, "second");
 }
 
 #[test]

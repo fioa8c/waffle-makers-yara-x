@@ -16,6 +16,9 @@ use yansi::Color::{Cyan, Green, Red, Yellow};
 use yansi::Paint;
 
 #[cfg(feature = "rules-profiling")]
+use std::cmp::Reverse;
+
+#[cfg(feature = "rules-profiling")]
 use yara_x::FileTime;
 use yara_x::errors::ScanError;
 use yara_x::{MetaValue, Patterns, Rule, Rules, ScanOptions, Scanner};
@@ -390,6 +393,11 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
                 scanner.use_mmap(false);
             }
 
+            #[cfg(feature = "rules-profiling")]
+            if profiling {
+                scanner.per_file_profiling(true);
+            }
+
             if fast_scan {
                 scanner.fast_scan(true);
             }
@@ -481,39 +489,42 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
         |scanner, _| {
             #[cfg(feature = "rules-profiling")]
             if profiling {
-                {
-                    let mut mer = slowest_rules.lock().unwrap();
-                    for profiling_data in scanner.slowest_rules(1000) {
-                        let incoming: ProfilingData = profiling_data.into();
-                        if let Some(r) = mer.iter_mut().find(|r| {
-                            r.rule == incoming.rule
-                                && r.namespace == incoming.namespace
-                        }) {
-                            r.condition_exec_time +=
-                                incoming.condition_exec_time;
-                            r.pattern_matching_time +=
-                                incoming.pattern_matching_time;
-                            r.total_time += incoming.total_time;
-                            r.top_offenders.extend(incoming.top_offenders);
-                            // Keep only the top 10 across threads.
-                            r.top_offenders.sort_by_key(|f| std::cmp::Reverse(f.time));
+                // Merge every rule's times, not just the rules above the
+                // 100ms threshold in this thread: a rule that is fast in each
+                // thread can still be slow in total. Every thread scans with
+                // the same `Rules`, so entries line up by index. The
+                // threshold is applied to the totals after the walk.
+                let mut mer = slowest_rules.lock().unwrap();
+                let rule_times = scanner.rule_times();
+                if mer.is_empty() {
+                    mer.extend(rule_times.into_iter().map(Into::into));
+                } else {
+                    debug_assert_eq!(mer.len(), rule_times.len());
+                    for (r, profiling_data) in mer.iter_mut().zip(rule_times) {
+                        r.condition_exec_time +=
+                            profiling_data.condition_exec_time;
+                        r.pattern_matching_time +=
+                            profiling_data.pattern_matching_time;
+                        r.total_time += profiling_data.condition_exec_time
+                            + profiling_data.pattern_matching_time;
+                        // Keep only the top 10 offending files across threads.
+                        if !profiling_data.top_offenders.is_empty() {
+                            r.top_offenders
+                                .extend(profiling_data.top_offenders);
+                            r.top_offenders.sort_by_key(|f| Reverse(f.time));
                             r.top_offenders.truncate(10);
-                        } else {
-                            mer.push(incoming);
                         }
                     }
                 }
-                {
-                    let mut files = slowest_files.lock().unwrap();
-                    for ft in scanner.slowest_files(10) {
-                        files.push(ft.into());
-                    }
-                    // Trim to bound growth; final sort/truncate happens
-                    // once after the walk.
-                    if files.len() > 1000 {
-                        files.sort_by_key(|f| std::cmp::Reverse(f.total_time));
-                        files.truncate(100);
-                    }
+                drop(mer);
+
+                let mut files = slowest_files.lock().unwrap();
+                files.extend(scanner.slowest_files(10).into_iter().map(Into::into));
+                // Trim to bound growth; the final sort and truncate happen
+                // once after the walk.
+                if files.len() > 1000 {
+                    files.sort_by_key(|f| Reverse(f.total_time));
+                    files.truncate(100);
                 }
             }
         },
@@ -548,6 +559,9 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
     #[cfg(feature = "rules-profiling")]
     if profiling {
         let mut mer = slowest_rules.lock().unwrap();
+        // Don't report rules that took less than 100ms in total, the same
+        // threshold `Scanner::slowest_rules` applies to a single scanner.
+        mer.retain(|r| r.total_time > Duration::from_millis(100));
 
         println!("\n«««««««««««« PROFILING INFORMATION »»»»»»»»»»»»");
 
@@ -560,7 +574,7 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
             );
         } else {
             // Sort by total time in descending order.
-            mer.sort_by_key(|r| std::cmp::Reverse(r.total_time));
+            mer.sort_by(|a, b| b.total_time.cmp(&a.total_time));
             println!("\n{}", "Slowest rules:".paint(Red).bold());
             for r in mer.iter().take(10) {
                 println!(
@@ -592,7 +606,7 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
 
         let mut files = slowest_files.lock().unwrap();
         if !files.is_empty() {
-            files.sort_by_key(|f| std::cmp::Reverse(f.total_time));
+            files.sort_by_key(|f| Reverse(f.total_time));
             files.truncate(10);
             println!("\n{}", "Slowest files:".paint(Red).bold());
             for f in files.iter() {

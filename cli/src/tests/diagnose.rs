@@ -1,5 +1,7 @@
 use assert_cmd::{Command, cargo_bin};
 use assert_fs::TempDir;
+#[cfg(feature = "rules-profiling")]
+use assert_fs::fixture::ChildPath;
 use assert_fs::prelude::*;
 use predicates::prelude::*;
 use serde_json;
@@ -142,6 +144,61 @@ fn diagnose_json_output() {
     assert_eq!(entries[0]["pattern"], "$a");
     assert_eq!(entries[0]["slow"], true);
     assert_eq!(entries[0]["atoms"]["count"], 2704);
+    assert_eq!(entries[0]["namespace"], "default");
+}
+
+/// Same-named rules in different namespaces stay apart, and a slow pattern
+/// shared by two rules is reported for both, even though it is compiled
+/// once.
+#[test]
+fn diagnose_reports_namespaces_and_shared_patterns() {
+    let temp_dir = TempDir::new().unwrap();
+    let first = temp_dir.child("first.yar");
+    first
+        .write_str(
+            r#"rule same { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+        )
+        .unwrap();
+    let second = temp_dir.child("second.yar");
+    second
+        .write_str(
+            r#"rule same { strings: $b = /[A-Za-z]{2,}/ condition: $b }"#,
+        )
+        .unwrap();
+
+    let output = Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg("--output-format=json")
+        .arg("--path-as-namespace")
+        .arg(first.path())
+        .arg(second.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output).expect("output is valid JSON");
+    let mut keys: Vec<(String, String)> = parsed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert_eq!(e["slow"], true);
+            let ns = e["namespace"].as_str().unwrap();
+            let file_name = ns.rsplit(['/', '\\']).next().unwrap();
+            (file_name.to_string(), e["pattern"].as_str().unwrap().to_string())
+        })
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            ("first.yar".to_string(), "$a".to_string()),
+            ("second.yar".to_string(), "$b".to_string()),
+        ]
+    );
 }
 
 /// Records produced while compiling an included file carry spans relative to
@@ -215,22 +272,34 @@ fn diagnose_scan_requires_profiling_feature() {
         ));
 }
 
+/// A rule with a statically slow pattern (`$a`) whose condition alone takes
+/// well over the profiler's 100ms threshold on any host: two million loop
+/// iterations, never true on a zero-filled sample. Upstream's own
+/// `rules_profiling` test relies on half as many crossing the threshold.
+/// The sample has no letters, so `$a` never matches and pattern search
+/// stays cheap.
+#[cfg(feature = "rules-profiling")]
+const TIMED_RULE: &str = r#"
+rule slow_rule {
+  strings: $a = /[A-Za-z]{2,}/
+  condition: for any i in (0..2000000) : (uint8(i % filesize) == 0xCC) or $a
+}
+"#;
+
+#[cfg(feature = "rules-profiling")]
+fn timed_rule_files(temp_dir: &TempDir) -> (ChildPath, ChildPath) {
+    let rules_file = temp_dir.child("rules.yar");
+    rules_file.write_str(TIMED_RULE).unwrap();
+    let sample_file = temp_dir.child("sample.bin");
+    sample_file.write_binary(&[0u8; 4096]).unwrap();
+    (rules_file, sample_file)
+}
+
 #[cfg(feature = "rules-profiling")]
 #[test]
 fn diagnose_scan_json_output_is_a_single_object() {
     let temp_dir = TempDir::new().unwrap();
-    let rules_file = temp_dir.child("rules.yar");
-    rules_file
-        .write_str(
-            r#"rule slow_rule { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
-        )
-        .unwrap();
-    let sample_file = temp_dir.child("sample.bin");
-    sample_file
-        .write_str(
-            &"The quick brown fox jumps over the lazy dog. ".repeat(2000),
-        )
-        .unwrap();
+    let (rules_file, sample_file) = timed_rule_files(&temp_dir);
 
     let output = Command::new(cargo_bin!("yr"))
         .arg("diagnose")
@@ -250,38 +319,23 @@ fn diagnose_scan_json_output_is_a_single_object() {
     assert_eq!(patterns.len(), 1);
     assert_eq!(patterns[0]["rule"], "slow_rule");
     assert_eq!(parsed["skipped_samples"], 0);
-    // Only rules above the profiler's 100ms threshold are listed, so the
-    // array can legitimately be empty on a fast host.
-    for rule in parsed["slowest_rules"].as_array().unwrap() {
-        assert_eq!(rule["rule"], "slow_rule");
-        assert!(rule["namespace"].is_string());
-        assert!(rule["total_time_ns"].is_u64());
-        assert!(rule["condition_exec_time_ns"].is_u64());
-        assert!(rule["pattern_matching_time_ns"].is_u64());
-        assert_eq!(rule["slow_patterns"], serde_json::json!(["$a"]));
-    }
+    let slowest = parsed["slowest_rules"].as_array().unwrap();
+    assert_eq!(slowest.len(), 1, "the timed rule must cross 100ms");
+    let rule = &slowest[0];
+    assert_eq!(rule["rule"], "slow_rule");
+    assert_eq!(rule["namespace"], "default");
+    assert!(rule["total_time_ns"].as_u64().unwrap() > 100_000_000);
+    assert!(rule["condition_exec_time_ns"].as_u64().unwrap() > 0);
+    assert!(rule["pattern_matching_time_ns"].is_u64());
+    assert_eq!(rule["slow_patterns"], serde_json::json!(["$a"]));
 }
 
 #[cfg(feature = "rules-profiling")]
 #[test]
 fn diagnose_scan_reports_rule_timing() {
     let temp_dir = TempDir::new().unwrap();
-    let rules_file = temp_dir.child("rules.yar");
-    rules_file
-        .write_str(
-            r#"rule slow_rule { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
-        )
-        .unwrap();
-    let sample_file = temp_dir.child("sample.bin");
-    sample_file
-        .write_str(
-            &"The quick brown fox jumps over the lazy dog. ".repeat(2000),
-        )
-        .unwrap();
+    let (rules_file, sample_file) = timed_rule_files(&temp_dir);
 
-    // `slowest_rules` only reports rules above a 100ms cumulative threshold,
-    // so depending on the host speed either the report or the threshold
-    // message is printed.
     Command::new(cargo_bin!("yr"))
         .arg("diagnose")
         .arg("--scan")
@@ -289,11 +343,12 @@ fn diagnose_scan_reports_rule_timing() {
         .arg(rules_file.path())
         .assert()
         .success()
-        .stdout(
-            predicate::str::contains("slowest rules while scanning")
-                .or(predicate::str::contains("100ms profiling threshold")),
-        )
-        .stdout(predicate::str::contains("slow_rule"));
+        .stdout(predicate::str::contains("slowest rules while scanning"))
+        .stdout(predicate::str::contains("rule default:slow_rule"))
+        .stdout(predicate::str::contains(
+            "statically-flagged slow patterns in this rule: $a",
+        ))
+        .stdout(predicate::str::contains("100ms profiling threshold").not());
 }
 
 #[cfg(feature = "rules-profiling")]

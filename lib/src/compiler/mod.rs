@@ -16,7 +16,7 @@ use std::{env, fmt, fs, io, iter};
 
 use bitflags::bitflags;
 use bstr::{BStr, ByteSlice};
-use itertools::izip;
+use itertools::{Itertools, MinMaxResult, izip};
 #[cfg(feature = "logging")]
 use log::*;
 use regex_syntax::hir;
@@ -315,17 +315,9 @@ pub struct Compiler<'a> {
     /// pattern is one with atoms shorter than 2 bytes.
     error_on_slow_pattern: bool,
 
-    /// When true, the compiler records structured diagnostics about each
-    /// compiled regexp/hex pattern. See
+    /// Structured pattern diagnostics. See
     /// [`Compiler::collect_pattern_diagnostics`].
-    pattern_diagnostics_enabled: bool,
-
-    /// Diagnostics recorded while `pattern_diagnostics_enabled` is true.
-    pattern_diagnostics: Vec<diagnostics::PatternDiagnostics>,
-
-    /// Identifier (e.g. `$a`) of the pattern currently being compiled.
-    /// Tracked only while `pattern_diagnostics_enabled` is true.
-    current_pattern_ident: Option<String>,
+    pattern_diagnostics: diagnostics::Collector,
 
     /// If true, a slow loop produces an error instead of a warning. A slow
     /// rule is one where the upper bound of the loop is potentially large.
@@ -561,9 +553,7 @@ impl<'a> Compiler<'a> {
             relaxed_re_syntax: false,
             hoisting: false,
             error_on_slow_pattern: false,
-            pattern_diagnostics_enabled: false,
-            pattern_diagnostics: Vec::new(),
-            current_pattern_ident: None,
+            pattern_diagnostics: diagnostics::Collector::default(),
             error_on_slow_loop: false,
             next_pattern_id: PatternId(0),
             fast_scan_max_matches: Vec::new(),
@@ -1132,7 +1122,7 @@ impl<'a> Compiler<'a> {
     /// sub-expressions that hurt atom extraction. Retrieve the records with
     /// [`Compiler::pattern_diagnostics`]. Disabled by default.
     pub fn collect_pattern_diagnostics(&mut self, yes: bool) -> &mut Self {
-        self.pattern_diagnostics_enabled = yes;
+        self.pattern_diagnostics.set_enabled(yes);
         self
     }
 
@@ -1140,7 +1130,7 @@ impl<'a> Compiler<'a> {
     /// [`Compiler::collect_pattern_diagnostics`] was enabled before calling
     /// [`Compiler::add_source`].
     pub fn pattern_diagnostics(&self) -> &[diagnostics::PatternDiagnostics] {
-        &self.pattern_diagnostics
+        self.pattern_diagnostics.records()
     }
 
     /// When enabled, potentially slow loops produce an error instead of a
@@ -1358,7 +1348,7 @@ impl Compiler<'_> {
                 .current_namespace
                 .global_header_constraints
                 .clone(),
-            pattern_diagnostics_len: self.pattern_diagnostics.len(),
+            pattern_diagnostics: self.pattern_diagnostics.checkpoint(),
         }
     }
 
@@ -1382,7 +1372,7 @@ impl Compiler<'_> {
             snapshot.global_filesize_bounds;
         self.current_namespace.global_header_constraints =
             snapshot.global_header_constraints;
-        self.pattern_diagnostics.truncate(snapshot.pattern_diagnostics_len);
+        self.pattern_diagnostics.rollback(snapshot.pattern_diagnostics);
 
         // Pattern IDs that are >= next_pattern_id are being discarded. Any pattern
         // associated to such IDs must be removed.
@@ -1874,20 +1864,13 @@ impl Compiler<'_> {
                 if let Some(literal_bytes) = literal_bytes
                     && Self::is_slow_pattern_bytes(literal_bytes)
                 {
-                    if self.pattern_diagnostics_enabled {
-                        self.pattern_diagnostics
-                            .push(diagnostics::PatternDiagnostics {
-                            rule_name: rule.identifier.name.to_string(),
-                            pattern_ident: pat.identifier().name.to_string(),
-                            span: pat.span().clone(),
-                            origin: self.report_builder.get_current_origin(),
-                            slow_reason: Some(
-                                diagnostics::SlowReason::CommonByteRepetition,
-                            ),
-                            atom_stats: None,
-                            culprits: Vec::new(),
-                        });
-                    }
+                    self.pattern_diagnostics.record_common_byte_repetition(
+                        self.ident_pool.get(self.current_namespace.ident_id),
+                        rule.identifier.name,
+                        pat.identifier().name,
+                        pat.span(),
+                        &self.report_builder,
+                    );
                     if self.error_on_slow_pattern {
                         self.restore_snapshot(snapshot);
                         return Err(errors::SlowPattern::build(
@@ -2128,6 +2111,13 @@ impl Compiler<'_> {
             });
 
             pattern_ids.push(pattern_id);
+            self.pattern_diagnostics.declare_pattern(
+                self.ident_pool.get(self.current_namespace.ident_id),
+                rule.identifier.name,
+                pattern_id,
+                pattern.identifier().name,
+                pattern.span(),
+            );
         }
 
         // The RuleId for the new rule is current length of `self.rules`. The
@@ -2158,10 +2148,8 @@ impl Compiler<'_> {
         {
             if pending_patterns.contains(pattern_id) {
                 let pattern_span = pattern.span().clone();
-                if self.pattern_diagnostics_enabled {
-                    self.current_pattern_ident =
-                        Some(pattern.identifier().name.to_string());
-                }
+                self.pattern_diagnostics
+                    .begin_pattern(*pattern_id, pattern.identifier().name);
                 match pattern.into_pattern() {
                     Pattern::Text(pattern) => {
                         self.c_literal_pattern(*pattern_id, pattern);
@@ -2193,7 +2181,7 @@ impl Compiler<'_> {
                 pending_patterns.remove(pattern_id);
             }
         }
-        self.current_pattern_ident = None;
+        self.pattern_diagnostics.end_patterns(&self.report_builder);
 
         // The last step is emitting the WASM code corresponding to the rule's
         // condition. This is done after every fallible function has been called
@@ -2883,58 +2871,6 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    /// Records a [`diagnostics::PatternDiagnostics`] entry for the pattern
-    /// segment that is currently being compiled. Only called when
-    /// `pattern_diagnostics_enabled` is true.
-    fn record_pattern_diagnostics(
-        &mut self,
-        hir: &re::hir::Hir,
-        re_atoms: &[re::RegexpAtom],
-        slow_reason: Option<diagnostics::SlowReason>,
-        span: Span,
-    ) {
-        let rule_name = self
-            .rules
-            .last()
-            .and_then(|rule| self.ident_pool.get(rule.ident_id))
-            .unwrap_or_default()
-            .to_string();
-
-        let mut min_len = usize::MAX;
-        let mut max_len = 0_usize;
-        let mut exact_count = 0_usize;
-        let mut samples = Vec::new();
-        for re_atom in re_atoms {
-            min_len = min_len.min(re_atom.atom.len());
-            max_len = max_len.max(re_atom.atom.len());
-            if re_atom.atom.is_exact() {
-                exact_count += 1;
-            }
-            if samples.len() < diagnostics::MAX_SAMPLE_ATOMS {
-                samples.push(re_atom.atom.as_ref().to_vec());
-            }
-        }
-
-        self.pattern_diagnostics.push(diagnostics::PatternDiagnostics {
-            rule_name,
-            pattern_ident: self
-                .current_pattern_ident
-                .clone()
-                .unwrap_or_default(),
-            span,
-            origin: self.report_builder.get_current_origin(),
-            slow_reason,
-            atom_stats: Some(diagnostics::AtomStats {
-                count: re_atoms.len(),
-                min_len: if re_atoms.is_empty() { 0 } else { min_len },
-                max_len,
-                exact_count,
-                samples,
-            }),
-            culprits: diagnostics::hir_analysis::find_culprits(hir.inner()),
-        });
-    }
-
     fn c_regexp(
         &mut self,
         hir: &re::hir::Hir,
@@ -2979,31 +2915,44 @@ impl Compiler<'_> {
             ));
         }
 
-        let slow_reason = diagnostics::SlowReason::from_atom_sizes(
-            re_atoms.iter().map(|re_atom| re_atom.atom.len()),
+        let (slow_pattern, note) =
+            match re_atoms.iter().map(|re_atom| re_atom.atom.len()).minmax() {
+                // No atoms, slow pattern.
+                MinMaxResult::NoElements => (true, None),
+                // Only one atom of len 0.
+                MinMaxResult::OneElement(0) => (
+                    true,
+                    Some(
+                        "this is an exceptionally extreme case that may severely degrade scanning throughput"
+                            .to_string(),
+                    ),
+                ),
+                // Only one atom shorter than 2 bytes, slow pattern.
+                MinMaxResult::OneElement(len) if len < 2 => (true, None),
+                // More than one atom, at least one is shorter than 2 bytes.
+                MinMaxResult::MinMax(min, _) if min < 2 => (true, None),
+                // More than 2700 atoms, all with exactly 2 bytes.
+                // Why 2700?. The larger the number of atoms the higher the
+                // odds of finding one of them in the data, which slows down
+                // the scan. The regex [A-Za-z]{N,} (with N>=2) produces
+                // (26+26)^2 = 2704 atoms. So, 2700 is large enough, but
+                // produces a warning with the aforementioned regex.
+                MinMaxResult::MinMax(2, 2) if re_atoms.len() > 2700 => {
+                    (true, None)
+                }
+                // In all other cases the pattern is not slow.
+                _ => (false, None),
+            };
+
+        self.pattern_diagnostics.record_regexp(
+            hir,
+            &re_atoms,
+            slow_pattern,
+            &span,
+            &self.report_builder,
         );
 
-        if self.pattern_diagnostics_enabled {
-            self.record_pattern_diagnostics(
-                hir,
-                &re_atoms,
-                slow_reason.clone(),
-                span.clone(),
-            );
-        }
-
-        if let Some(reason) = &slow_reason {
-            let note = if matches!(
-                reason,
-                diagnostics::SlowReason::ZeroLengthAtom
-            ) {
-                Some(
-                    "this is an exceptionally extreme case that may severely degrade scanning throughput"
-                        .to_string(),
-                )
-            } else {
-                None
-            };
+        if slow_pattern {
             if self.error_on_slow_pattern {
                 return Err(errors::SlowPattern::build(
                     &self.report_builder,
@@ -3525,7 +3474,7 @@ struct Snapshot {
     rule_constraints_len: usize,
     global_filesize_bounds: FilesizeBounds,
     global_header_constraints: HeaderConstraint,
-    pattern_diagnostics_len: usize,
+    pattern_diagnostics: usize,
 }
 
 /// Represents a list of warnings.
