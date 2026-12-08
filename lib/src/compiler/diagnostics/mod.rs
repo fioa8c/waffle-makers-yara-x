@@ -261,17 +261,34 @@ impl Collector {
 
     /// Records the regexp or hex pattern segment that is being compiled,
     /// with the atoms extracted from it.
+    ///
+    /// `slow_pattern` is the verdict of upstream's own slow-pattern check in
+    /// `Compiler::c_regexp`. [`SlowReason::from_atom_sizes`] mirrors that
+    /// check to explain the verdict; in debug builds (and so in every test
+    /// run) a disagreement panics, which flags an upstream change to the
+    /// thresholds that this module must follow.
     pub fn record_regexp(
         &mut self,
         hir: &Hir,
         re_atoms: &[RegexpAtom],
-        slow_reason: Option<&SlowReason>,
+        slow_pattern: bool,
         span: &Span,
         report_builder: &ReportBuilder,
     ) {
+        let atom_sizes = || re_atoms.iter().map(|re_atom| re_atom.atom.len());
+
+        debug_assert_eq!(
+            SlowReason::from_atom_sizes(atom_sizes()).is_some(),
+            slow_pattern,
+            "SlowReason::from_atom_sizes disagrees with the slow-pattern \
+             check in Compiler::c_regexp; update it to match"
+        );
+
         if !self.enabled {
             return;
         }
+
+        let slow_reason = SlowReason::from_atom_sizes(atom_sizes());
 
         let (rule_name, pattern_ident) =
             self.current.clone().unwrap_or_default();
@@ -296,7 +313,7 @@ impl Collector {
             pattern_ident,
             span: span.clone(),
             origin: report_builder.get_current_origin(),
-            slow_reason: slow_reason.cloned(),
+            slow_reason,
             atom_stats: Some(AtomStats {
                 count: re_atoms.len(),
                 min_len: if re_atoms.is_empty() { 0 } else { min_len },
