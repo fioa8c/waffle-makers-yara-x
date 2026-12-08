@@ -600,6 +600,19 @@ impl<'r> Scanner<'r> {
         self.ctx.get().slowest_rules(n)
     }
 
+    /// Returns profiling data for every rule, in the order the rules were
+    /// compiled, without the 100ms threshold and sorting that
+    /// [`Scanner::slowest_rules`] applies.
+    ///
+    /// Use it to merge profiling data from several scanners built from the
+    /// same [`Rules`]: their entries line up by index. Apply any threshold
+    /// to the merged totals, so a rule that is fast in each scanner but slow
+    /// overall isn't dropped.
+    #[cfg(feature = "rules-profiling")]
+    pub fn rule_times(&self) -> Vec<ProfilingData<'_>> {
+        self.ctx.get().rule_times()
+    }
+
     /// Turns per-file profiling on or off. Disabled by default.
     ///
     /// When enabled, each labeled scan (a `scan_file*` call, or a scan with

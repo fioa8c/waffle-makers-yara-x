@@ -15,6 +15,8 @@ use std::time::Duration;
 use rustc_hash::FxHashMap;
 
 use crate::compiler::{PatternId, RuleInfo};
+use crate::scanner::ProfilingData;
+use crate::scanner::context::ScanContext;
 
 /// How many offenders are kept per rule, and how many slowest files overall.
 const TOP_K: usize = 10;
@@ -185,6 +187,47 @@ pub struct FileTime {
     pub label: String,
     /// Time spent on this single scan.
     pub time: Duration,
+}
+
+impl ScanContext<'_, '_> {
+    /// Returns the profiling data of every rule, in the order the rules were
+    /// compiled, with no time threshold and no sorting.
+    ///
+    /// Unlike [`ScanContext::slowest_rules`], which drops rules under 100ms,
+    /// this is meant for merging: scanners built from the same `Rules`
+    /// return entries that line up by index.
+    pub(crate) fn rule_times(&self) -> Vec<ProfilingData<'_>> {
+        let rules = self.compiled_rules;
+        rules
+            .rules()
+            .iter()
+            .zip(self.time_spent_in_rule.iter())
+            .enumerate()
+            .map(|(rule_idx, (rule, condition_exec_time))| {
+                let pattern_matching_time: u64 = rule
+                    .patterns
+                    .iter()
+                    .filter_map(|p| {
+                        self.time_spent_in_pattern.get(&p.pattern_id)
+                    })
+                    .sum();
+                ProfilingData {
+                    namespace: rules
+                        .ident_pool()
+                        .get(rule.namespace_ident_id)
+                        .unwrap(),
+                    rule: rules.ident_pool().get(rule.ident_id).unwrap(),
+                    condition_exec_time: Duration::from_nanos(
+                        *condition_exec_time,
+                    ),
+                    pattern_matching_time: Duration::from_nanos(
+                        pattern_matching_time,
+                    ),
+                    top_offenders: self.profile.top_offenders(rule_idx),
+                }
+            })
+            .collect()
+    }
 }
 
 /// A bounded top-K min-heap of `(Duration, label)` pairs, sorted descending

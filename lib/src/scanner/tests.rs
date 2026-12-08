@@ -1321,6 +1321,46 @@ fn rules_profiling_scan_file_auto_labels_with_path() {
     assert!(offenders.iter().all(|f| f.label != "ignored_label"));
 }
 
+/// `rule_times` returns every rule, in compiled order and without the 100ms
+/// threshold, so results from several scanners can be merged by index.
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn rules_profiling_rule_times_covers_every_rule() {
+    let rules = crate::compile(
+        r#"
+    rule fast { condition: true }
+    rule slow {
+      condition:
+        for any i in (0..1000000) : (uint8(i) == 0xCC)
+    }
+    rule never_true { strings: $a = "zzzz" condition: $a }
+    "#,
+    )
+    .unwrap();
+
+    let mut scanners = [Scanner::new(&rules), Scanner::new(&rules)];
+    for scanner in scanners.iter_mut() {
+        scanner.scan(b"foobar").unwrap();
+    }
+
+    for scanner in &scanners {
+        let times = scanner.rule_times();
+        let names: Vec<_> = times.iter().map(|t| t.rule).collect();
+        assert_eq!(names, ["fast", "slow", "never_true"]);
+        assert!(times.iter().all(|t| t.namespace == "default"));
+
+        // Same totals as `slowest_rules` for the rules it reports.
+        for slow in scanner.slowest_rules(10) {
+            let t = times.iter().find(|t| t.rule == slow.rule).unwrap();
+            assert_eq!(t.condition_exec_time, slow.condition_exec_time);
+            assert_eq!(t.pattern_matching_time, slow.pattern_matching_time);
+        }
+    }
+
+    // `fast` is far below the threshold but still has an entry to merge.
+    assert!(scanners[0].slowest_rules(10).iter().all(|r| r.rule != "fast"));
+}
+
 #[cfg(feature = "rules-profiling")]
 const SLOW_RULE: &str = r#"
     rule slow {

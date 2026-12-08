@@ -489,12 +489,18 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
         |scanner, _| {
             #[cfg(feature = "rules-profiling")]
             if profiling {
+                // Merge every rule's times, not just the rules above the
+                // 100ms threshold in this thread: a rule that is fast in each
+                // thread can still be slow in total. Every thread scans with
+                // the same `Rules`, so entries line up by index. The
+                // threshold is applied to the totals after the walk.
                 let mut mer = slowest_rules.lock().unwrap();
-                for profiling_data in scanner.slowest_rules(1000) {
-                    if let Some(r) = mer.iter_mut().find(|r| {
-                        r.rule == profiling_data.rule
-                            && r.namespace == profiling_data.namespace
-                    }) {
+                let rule_times = scanner.rule_times();
+                if mer.is_empty() {
+                    mer.extend(rule_times.into_iter().map(Into::into));
+                } else {
+                    debug_assert_eq!(mer.len(), rule_times.len());
+                    for (r, profiling_data) in mer.iter_mut().zip(rule_times) {
                         r.condition_exec_time +=
                             profiling_data.condition_exec_time;
                         r.pattern_matching_time +=
@@ -502,11 +508,12 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
                         r.total_time += profiling_data.condition_exec_time
                             + profiling_data.pattern_matching_time;
                         // Keep only the top 10 offending files across threads.
-                        r.top_offenders.extend(profiling_data.top_offenders);
-                        r.top_offenders.sort_by_key(|f| Reverse(f.time));
-                        r.top_offenders.truncate(10);
-                    } else {
-                        mer.push(profiling_data.into());
+                        if !profiling_data.top_offenders.is_empty() {
+                            r.top_offenders
+                                .extend(profiling_data.top_offenders);
+                            r.top_offenders.sort_by_key(|f| Reverse(f.time));
+                            r.top_offenders.truncate(10);
+                        }
                     }
                 }
                 drop(mer);
@@ -552,6 +559,9 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
     #[cfg(feature = "rules-profiling")]
     if profiling {
         let mut mer = slowest_rules.lock().unwrap();
+        // Don't report rules that took less than 100ms in total, the same
+        // threshold `Scanner::slowest_rules` applies to a single scanner.
+        mer.retain(|r| r.total_time > Duration::from_millis(100));
 
         println!("\n«««««««««««« PROFILING INFORMATION »»»»»»»»»»»»");
 
