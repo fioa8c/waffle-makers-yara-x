@@ -608,9 +608,9 @@ fn scan_sample(
     compiler: yara_x::Compiler,
     sample_path: &Path,
 ) -> anyhow::Result<SampleScan> {
-    sample_path.metadata().with_context(|| {
-        format!("can't open `{}`", sample_path.display())
-    })?;
+    sample_path
+        .metadata()
+        .with_context(|| format!("can't open `{}`", sample_path.display()))?;
 
     let rules = compiler.build();
     let mut scanner = yara_x::Scanner::new(&rules);
