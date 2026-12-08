@@ -1023,7 +1023,7 @@ fn rule_offenders(
     scanner: &Scanner,
     rule_idx: usize,
 ) -> Vec<crate::scanner::FileTime> {
-    scanner.ctx.get().top_offenders_per_rule[rule_idx].sorted_snapshot()
+    scanner.ctx.get().profile.top_offenders(rule_idx)
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1295,6 +1295,13 @@ fn rules_profiling_scan_file_auto_labels_with_path() {
 
     let mut scanner = Scanner::new(&rules);
     scanner.scan_file(&path).unwrap();
+    // The path also wins over an explicit label in the options.
+    scanner
+        .scan_file_with_options(
+            &path,
+            crate::ScanOptions::new().label("ignored_label"),
+        )
+        .unwrap();
 
     let offenders = rule_offenders(&scanner, 0);
     let files = scanner.slowest_files(10);
@@ -1303,6 +1310,8 @@ fn rules_profiling_scan_file_auto_labels_with_path() {
 
     assert!(offenders.iter().any(|f| f.label == expected));
     assert!(files.iter().any(|f| f.label == expected));
+    assert!(files.iter().all(|f| f.label != "ignored_label"));
+    assert!(offenders.iter().all(|f| f.label != "ignored_label"));
 }
 
 #[test]

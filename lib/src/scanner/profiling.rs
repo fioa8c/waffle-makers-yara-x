@@ -1,9 +1,129 @@
-//! Profiling helpers: bounded top-K min-heap and the `FileTime` data type
-//! used to attribute incremental scan time to a labeled input.
+//! Per-scan profiling attribution.
+//!
+//! Upstream's profiler accumulates time per rule and per pattern across all
+//! scans. This module keeps the fork's extra state, [`ScanProfile`], which
+//! turns those cumulative counters into per-scan deltas and remembers which
+//! labeled inputs were the most expensive, per rule and overall. It lives
+//! here instead of in `ScanContext` so upstream's scanner files carry a
+//! single field and a few call sites.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Duration;
+
+use rustc_hash::FxHashMap;
+
+use crate::compiler::{PatternId, RuleInfo};
+
+/// How many offenders are kept per rule, and how many slowest files overall.
+const TOP_K: usize = 10;
+
+/// Per-scan attribution state owned by a `ScanContext`.
+pub(crate) struct ScanProfile {
+    /// Per-rule snapshot of `time_spent_in_rule` taken at the end of the
+    /// previous scan; used to compute per-scan deltas.
+    rule_baseline: Vec<u64>,
+    /// Per-pattern snapshot of `time_spent_in_pattern` taken at the end of
+    /// the previous scan; used to compute per-scan deltas.
+    pattern_baseline: FxHashMap<PatternId, u64>,
+    /// One bounded top-K min-heap per rule. Each entry is a
+    /// `(time spent on this scan, label)` pair. The inner heap does not
+    /// allocate until the first insertion.
+    offenders_per_rule: Vec<BoundedTopK>,
+    /// Bounded top-K min-heap holding the labels of the scans with the
+    /// longest wall-clock duration.
+    top_files: BoundedTopK,
+}
+
+impl ScanProfile {
+    pub fn new(num_rules: usize) -> Self {
+        Self {
+            rule_baseline: vec![0; num_rules],
+            pattern_baseline: FxHashMap::default(),
+            offenders_per_rule: (0..num_rules)
+                .map(|_| BoundedTopK::new(TOP_K))
+                .collect(),
+            top_files: BoundedTopK::new(TOP_K),
+        }
+    }
+
+    /// The scans where the rule at `rule_idx` spent the most time, sorted
+    /// descending by time.
+    pub fn top_offenders(&self, rule_idx: usize) -> Vec<FileTime> {
+        self.offenders_per_rule[rule_idx].sorted_snapshot()
+    }
+
+    /// Up to `n` labeled scans with the longest wall-clock duration, sorted
+    /// descending by time.
+    pub fn slowest_files(&self, n: usize) -> Vec<FileTime> {
+        let mut v = self.top_files.sorted_snapshot();
+        v.truncate(n);
+        v
+    }
+
+    /// Records the scan that just finished.
+    ///
+    /// `time_spent_in_rule` and `time_spent_in_pattern` are upstream's
+    /// cumulative counters. The difference against the baselines is this
+    /// scan's share, and it is charged to `label`. Without a label nothing
+    /// is recorded, but the baselines still advance so the next labeled scan
+    /// gets only its own delta.
+    ///
+    /// `scan_nanos` is the wall-clock duration of the whole scan, which is
+    /// what the slowest-files heap records. It is deliberately not the sum
+    /// of per-rule times: patterns shared by several rules would be counted
+    /// more than once, and pattern search and module parsing time would be
+    /// missing.
+    pub fn record(
+        &mut self,
+        rules: &[RuleInfo],
+        time_spent_in_rule: &[u64],
+        time_spent_in_pattern: &FxHashMap<PatternId, u64>,
+        label: Option<String>,
+        scan_nanos: u64,
+    ) {
+        if let Some(label) = label {
+            for (rule_idx, rule) in rules.iter().enumerate() {
+                // `saturating_sub` is defensive; current >= baseline in the
+                // well-formed case.
+                let cond_delta = time_spent_in_rule[rule_idx]
+                    .saturating_sub(self.rule_baseline[rule_idx]);
+
+                let mut pat_delta: u64 = 0;
+                for p in rule.patterns.iter() {
+                    let current = time_spent_in_pattern
+                        .get(&p.pattern_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let baseline = self
+                        .pattern_baseline
+                        .get(&p.pattern_id)
+                        .copied()
+                        .unwrap_or(0);
+                    pat_delta += current.saturating_sub(baseline);
+                }
+
+                let rule_total = cond_delta + pat_delta;
+                if rule_total > 0 {
+                    self.offenders_per_rule[rule_idx].insert(
+                        Duration::from_nanos(rule_total),
+                        label.clone(),
+                    );
+                }
+            }
+
+            if scan_nanos > 0 {
+                self.top_files.insert(Duration::from_nanos(scan_nanos), label);
+            }
+        }
+
+        // Advance baselines to match the current counter values.
+        self.rule_baseline.copy_from_slice(time_spent_in_rule);
+        for (pid, t) in time_spent_in_pattern.iter() {
+            self.pattern_baseline.insert(*pid, *t);
+        }
+    }
+}
 
 /// A single (label, time) pair used in offender lists.
 ///

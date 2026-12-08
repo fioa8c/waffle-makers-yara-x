@@ -417,10 +417,6 @@ impl<'r> Scanner<'r> {
         &'a mut self,
         data: &'a [u8],
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
-        #[cfg(feature = "rules-profiling")]
-        {
-            self.ctx.get_mut().current_label = None;
-        }
         let mut data = data;
         if let Some(max) = self.max_scan_size
             && data.len() > max
@@ -438,26 +434,15 @@ impl<'r> Scanner<'r> {
     where
         P: AsRef<Path>,
     {
-        let target_path = target.as_ref();
-        #[cfg(feature = "rules-profiling")]
-        {
-            let label = target_path.to_string_lossy().into_owned();
-            self.ctx.get_mut().current_label = Some(label);
-        }
-        let data = self.load_file(target_path)?;
-        self.scan_impl(data, None)
+        self.scan_file_impl(target.as_ref(), None)
     }
 
     /// Like [`Scanner::scan`], but allows to specify additional scan options.
     pub fn scan_with_options<'a, 'opts>(
         &'a mut self,
         data: &'a [u8],
-        #[allow(unused_mut)] mut options: ScanOptions<'opts>,
+        options: ScanOptions<'opts>,
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
-        #[cfg(feature = "rules-profiling")]
-        {
-            self.ctx.get_mut().current_label = options.label.take();
-        }
         let mut data = data;
         if let Some(max) = self.max_scan_size
             && data.len() > max
@@ -472,23 +457,12 @@ impl<'r> Scanner<'r> {
     pub fn scan_file_with_options<'opts, P>(
         &mut self,
         target: P,
-        #[allow(unused_mut)] mut options: ScanOptions<'opts>,
+        options: ScanOptions<'opts>,
     ) -> Result<ScanResults<'_, 'r>, ScanError>
     where
         P: AsRef<Path>,
     {
-        let target_path = target.as_ref();
-        #[cfg(feature = "rules-profiling")]
-        {
-            // For file scans, the path always wins over any explicit label
-            // in `options`. We still drain `options.label` so it doesn't
-            // leak into the next scan if the same options were reused.
-            let _ = options.label.take();
-            let label = target_path.to_string_lossy().into_owned();
-            self.ctx.get_mut().current_label = Some(label);
-        }
-        let data = self.load_file(target_path)?;
-        self.scan_impl(data, Some(options))
+        self.scan_file_impl(target.as_ref(), Some(options))
     }
 
     /// Sets the value of a global variable.
@@ -635,7 +609,7 @@ impl<'r> Scanner<'r> {
     /// [`Scanner::clear_profiling_data`] to reset.
     #[cfg(feature = "rules-profiling")]
     pub fn slowest_files(&self, n: usize) -> Vec<FileTime> {
-        self.ctx.get().slowest_files(n)
+        self.ctx.get().profile.slowest_files(n)
     }
 
     /// Clears all accumulated profiling data.
@@ -847,11 +821,40 @@ impl<'r> Scanner<'r> {
         Ok(())
     }
 
+    /// Scans the file at `path`. With `rules-profiling`, the scan is labeled
+    /// with the path, which takes precedence over any label in `options`.
+    fn scan_file_impl<'a, 'opts>(
+        &'a mut self,
+        path: &Path,
+        options: Option<ScanOptions<'opts>>,
+    ) -> Result<ScanResults<'a, 'r>, ScanError> {
+        let data = self.load_file(path)?;
+        #[cfg(feature = "rules-profiling")]
+        let label = Some(path.to_string_lossy().into_owned());
+        #[cfg(not(feature = "rules-profiling"))]
+        let label = None;
+        self.scan_labeled(data, options, label)
+    }
+
     fn scan_impl<'a, 'opts>(
         &'a mut self,
         data: ScannedData<'a>,
         options: Option<ScanOptions<'opts>>,
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
+        self.scan_labeled(data, options, None)
+    }
+
+    /// Runs the scan and, with `rules-profiling`, charges its time to
+    /// `label`, or to the label in `options` when `label` is `None`.
+    fn scan_labeled<'a, 'opts>(
+        &'a mut self,
+        data: ScannedData<'a>,
+        #[allow(unused_mut)] mut options: Option<ScanOptions<'opts>>,
+        #[allow(unused_variables)] label: Option<String>,
+    ) -> Result<ScanResults<'a, 'r>, ScanError> {
+        #[cfg(feature = "rules-profiling")]
+        let label = label
+            .or_else(|| options.as_mut().and_then(|opts| opts.label.take()));
         #[cfg(feature = "rules-profiling")]
         let scan_start = self.ctx.get().clock.raw();
 
@@ -862,7 +865,13 @@ impl<'r> Scanner<'r> {
             let ctx = self.ctx.get_mut();
             let scan_nanos =
                 ctx.clock.delta_as_nanos(scan_start, ctx.clock.raw());
-            ctx.record_scan_attribution(scan_nanos);
+            ctx.profile.record(
+                ctx.compiled_rules.rules(),
+                &ctx.time_spent_in_rule,
+                &ctx.time_spent_in_pattern,
+                label,
+                scan_nanos,
+            );
         }
 
         inner_result?;
