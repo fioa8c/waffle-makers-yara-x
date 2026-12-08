@@ -200,10 +200,21 @@ impl<'a> ScanOptions<'a> {
     /// Provides a human-readable label for this scan.
     ///
     /// Used by profiling to attribute incremental time to a specific input.
-    /// Has no effect when the `rules-profiling` feature is disabled.
-    #[cfg(feature = "rules-profiling")]
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
+    /// Has no effect when the `rules-profiling` feature is disabled; the
+    /// method is always available so callers don't need to feature-gate
+    /// their own code.
+    pub fn label(
+        #[allow(unused_mut)] mut self,
+        label: impl Into<String>,
+    ) -> Self {
+        #[cfg(feature = "rules-profiling")]
+        {
+            self.label = Some(label.into());
+        }
+        #[cfg(not(feature = "rules-profiling"))]
+        {
+            let _ = label;
+        }
         self
     }
 }
@@ -613,12 +624,15 @@ impl<'r> Scanner<'r> {
         self.ctx.get().slowest_rules(n)
     }
 
-    /// Returns up to `n` labeled scans that took the most total time across
-    /// all rules. Each entry is the sum of every rule's incremental time on
-    /// a single scan. Useful for identifying pathological input files.
+    /// Returns up to `n` labeled scans with the longest duration. Each entry
+    /// is the wall-clock duration of a single labeled scan (rule evaluation,
+    /// pattern search and module parsing), not a sum of per-rule times. For
+    /// `scan_file*` it excludes the time spent reading or mapping the file.
+    /// Useful for identifying pathological input files.
     ///
-    /// Like [`Scanner::slowest_rules`], the data is cumulative across scans;
-    /// use [`Scanner::clear_profiling_data`] to reset.
+    /// Scans done through the block scanner are not attributed. Like
+    /// [`Scanner::slowest_rules`], the data is cumulative across scans; use
+    /// [`Scanner::clear_profiling_data`] to reset.
     #[cfg(feature = "rules-profiling")]
     pub fn slowest_files(&self, n: usize) -> Vec<FileTime> {
         self.ctx.get().slowest_files(n)
@@ -838,10 +852,18 @@ impl<'r> Scanner<'r> {
         data: ScannedData<'a>,
         options: Option<ScanOptions<'opts>>,
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
+        #[cfg(feature = "rules-profiling")]
+        let scan_start = self.ctx.get().clock.raw();
+
         let inner_result = self.scan_impl_inner(data, options);
 
         #[cfg(feature = "rules-profiling")]
-        self.ctx.get_mut().record_scan_attribution();
+        {
+            let ctx = self.ctx.get_mut();
+            let scan_nanos =
+                ctx.clock.delta_as_nanos(scan_start, ctx.clock.raw());
+            ctx.record_scan_attribution(scan_nanos);
+        }
 
         inner_result?;
 

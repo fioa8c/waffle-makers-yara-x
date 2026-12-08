@@ -647,6 +647,13 @@ impl ReportBuilder {
         self.current_source_id.get()
     }
 
+    /// Returns the origin (as specified by [`SourceCode::with_origin`]) of
+    /// the source code identified by the current [`SourceId`], if any.
+    pub(crate) fn get_current_origin(&self) -> Option<String> {
+        let source_id = self.get_current_source_id()?;
+        self.code_cache.read().get(&source_id)?.origin.clone()
+    }
+
     /// Sets the current [`SourceId`] to the given one.
     pub fn set_current_source_id(&mut self, source_id: SourceId) {
         self.current_source_id.set(Some(source_id));

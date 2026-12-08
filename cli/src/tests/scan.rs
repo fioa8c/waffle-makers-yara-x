@@ -575,28 +575,30 @@ rule slow_a {
     let out =
         String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
 
-    // Threshold-based skip: on under-powered hosts the rule may not cross
-    // the 100ms cumulative threshold and no offender block will be printed.
-    // In that case there is nothing meaningful to assert structurally.
-    if out.contains("top offending files") {
-        let large_path = large.path().to_string_lossy().into_owned();
-        let small_path = small.path().to_string_lossy().into_owned();
+    // The "Slowest files" section has no time threshold, so it is always
+    // printed with both scanned files. Ordering between large and small
+    // depends on memory access patterns / cache effects and is not
+    // structurally reliable, so we don't assert on it.
+    let large_path = large.path().to_string_lossy().into_owned();
+    let small_path = small.path().to_string_lossy().into_owned();
+    let (_, slowest_files) = out
+        .split_once("Slowest files:")
+        .expect("Slowest files: header must appear");
+    assert!(
+        slowest_files.contains(&large_path),
+        "large.bin path should appear under Slowest files"
+    );
+    assert!(
+        slowest_files.contains(&small_path),
+        "small.bin path should appear under Slowest files"
+    );
 
-        // Both files appear in the offender output and the Slowest files
-        // section header is printed. Ordering between large vs small
-        // depends on memory access patterns / cache effects and is not
-        // structurally reliable, so we don't assert on it.
-        assert!(out.contains(&large_path), "large.bin path should appear");
-        assert!(out.contains(&small_path), "small.bin path should appear");
-        assert!(
-            out.contains("Slowest files:"),
-            "Slowest files: header must appear"
-        );
-    } else {
-        eprintln!(
-            "note: profiling threshold not crossed on this host; \
-             smoke assertions skipped"
-        );
+    // The per-rule offender block depends on the rule crossing the 100ms
+    // cumulative threshold of `slowest_rules`, which is host dependent.
+    if let Some((_, rest)) = out.split_once("top offending files") {
+        let offenders = rest.split_once("Slowest files:").unwrap().0;
+        assert!(offenders.contains(&large_path));
+        assert!(offenders.contains(&small_path));
     }
 }
 

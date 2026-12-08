@@ -1880,6 +1880,7 @@ impl Compiler<'_> {
                             rule_name: rule.identifier.name.to_string(),
                             pattern_ident: pat.identifier().name.to_string(),
                             span: pat.span().clone(),
+                            origin: self.report_builder.get_current_origin(),
                             slow_reason: Some(
                                 diagnostics::SlowReason::CommonByteRepetition,
                             ),
@@ -2921,6 +2922,7 @@ impl Compiler<'_> {
                 .clone()
                 .unwrap_or_default(),
             span,
+            origin: self.report_builder.get_current_origin(),
             slow_reason,
             atom_stats: Some(diagnostics::AtomStats {
                 count: re_atoms.len(),

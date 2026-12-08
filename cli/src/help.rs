@@ -240,7 +240,7 @@ or relative to the current directory."#;
 
 pub const SCAN_FILTER_LONG_HELP: &str = r#"Only scan files that match the given pattern
 
-Patterns can contains the following wildcards:
+Patterns can contain the following wildcards:
 
 ?      matches any single character.
 
