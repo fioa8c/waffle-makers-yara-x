@@ -256,6 +256,9 @@ Patterns can contain the following wildcards:
 This option can be used more than once with different patterns. In such cases
 files matching any of the patterns will be scanned.
 
+Patterns are matched against paths relative to <TARGET_PATH>, which must be a
+directory. This option can't be used with --scan-list.
+
 Examples:
 
 --filter "**/*.exe"
