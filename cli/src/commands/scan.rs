@@ -393,6 +393,11 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
                 scanner.use_mmap(false);
             }
 
+            #[cfg(feature = "rules-profiling")]
+            if profiling {
+                scanner.per_file_profiling(true);
+            }
+
             if fast_scan {
                 scanner.fast_scan(true);
             }

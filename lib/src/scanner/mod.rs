@@ -2,6 +2,7 @@
 
 The scanner takes the rules produces by the compiler and scans data with them.
 */
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::fs;
@@ -159,7 +160,8 @@ pub struct ProfilingData<'r> {
     /// Time spent matching the rule's patterns.
     pub pattern_matching_time: Duration,
     /// Up to 10 scans where this rule consumed the most time, sorted
-    /// descending by `time`.
+    /// descending by `time`. Empty unless [`Scanner::per_file_profiling`]
+    /// is enabled.
     pub top_offenders: Vec<FileTime>,
 }
 
@@ -598,11 +600,33 @@ impl<'r> Scanner<'r> {
         self.ctx.get().slowest_rules(n)
     }
 
+    /// Turns per-file profiling on or off. Disabled by default.
+    ///
+    /// When enabled, each labeled scan (a `scan_file*` call, or a scan with
+    /// [`ScanOptions::label`]) is charged to its label, which feeds
+    /// [`Scanner::slowest_files`] and the `top_offenders` of
+    /// [`Scanner::slowest_rules`]. This walks every rule and pattern after
+    /// each scan, so leave it off unless you read those results. Scans made
+    /// while it was off are never attributed, and turning it off keeps what
+    /// was already recorded. The cumulative per-rule times reported by
+    /// [`Scanner::slowest_rules`] are collected either way.
+    #[cfg(feature = "rules-profiling")]
+    pub fn per_file_profiling(&mut self, yes: bool) -> &mut Self {
+        let ctx = self.ctx.get_mut();
+        ctx.profile.set_enabled(
+            yes,
+            &ctx.time_spent_in_rule,
+            &ctx.time_spent_in_pattern,
+        );
+        self
+    }
+
     /// Returns up to `n` labeled scans with the longest duration. Each entry
     /// is the wall-clock duration of a single labeled scan (rule evaluation,
     /// pattern search and module parsing), not a sum of per-rule times. For
     /// `scan_file*` it excludes the time spent reading or mapping the file.
-    /// Useful for identifying pathological input files.
+    /// Useful for identifying pathological input files. Empty unless
+    /// [`Scanner::per_file_profiling`] is enabled.
     ///
     /// Scans done through the block scanner are not attributed. Like
     /// [`Scanner::slowest_rules`], the data is cumulative across scans; use
@@ -829,10 +853,8 @@ impl<'r> Scanner<'r> {
         options: Option<ScanOptions<'opts>>,
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
         let data = self.load_file(path)?;
-        #[cfg(feature = "rules-profiling")]
-        let label = Some(path.to_string_lossy().into_owned());
-        #[cfg(not(feature = "rules-profiling"))]
-        let label = None;
+        // Borrowed, so this costs nothing unless the path isn't UTF-8.
+        let label = Some(path.to_string_lossy());
         self.scan_labeled(data, options, label)
     }
 
@@ -850,11 +872,12 @@ impl<'r> Scanner<'r> {
         &'a mut self,
         data: ScannedData<'a>,
         #[allow(unused_mut)] mut options: Option<ScanOptions<'opts>>,
-        #[allow(unused_variables)] label: Option<String>,
+        #[allow(unused_variables)] label: Option<Cow<'_, str>>,
     ) -> Result<ScanResults<'a, 'r>, ScanError> {
         #[cfg(feature = "rules-profiling")]
-        let label = label
-            .or_else(|| options.as_mut().and_then(|opts| opts.label.take()));
+        let label = label.or_else(|| {
+            options.as_mut().and_then(|opts| opts.label.take()).map(Cow::Owned)
+        });
         #[cfg(feature = "rules-profiling")]
         let scan_start = self.ctx.get().clock.raw();
 
@@ -869,7 +892,7 @@ impl<'r> Scanner<'r> {
                 ctx.compiled_rules.rules(),
                 &ctx.time_spent_in_rule,
                 &ctx.time_spent_in_pattern,
-                label,
+                label.as_deref(),
                 scan_nanos,
             );
         }

@@ -9,6 +9,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustc_hash::FxHashMap;
@@ -19,38 +20,79 @@ use crate::compiler::{PatternId, RuleInfo};
 const TOP_K: usize = 10;
 
 /// Per-scan attribution state owned by a `ScanContext`.
+///
+/// Disabled by default: until [`ScanProfile::set_enabled`] turns it on,
+/// [`ScanProfile::record`] returns immediately and nothing is allocated.
+/// Upstream's cumulative per-rule profiling is not affected either way.
 pub(crate) struct ScanProfile {
+    enabled: bool,
     /// Per-rule snapshot of `time_spent_in_rule` taken at the end of the
     /// previous scan; used to compute per-scan deltas.
     rule_baseline: Vec<u64>,
     /// Per-pattern snapshot of `time_spent_in_pattern` taken at the end of
     /// the previous scan; used to compute per-scan deltas.
     pattern_baseline: FxHashMap<PatternId, u64>,
-    /// One bounded top-K min-heap per rule. Each entry is a
-    /// `(time spent on this scan, label)` pair. The inner heap does not
-    /// allocate until the first insertion.
+    /// One bounded top-K min-heap per rule, allocated when attribution is
+    /// first enabled. Each entry is a `(time spent on this scan, label)`
+    /// pair. The inner heap does not allocate until the first insertion.
     offenders_per_rule: Vec<BoundedTopK>,
     /// Bounded top-K min-heap holding the labels of the scans with the
     /// longest wall-clock duration.
     top_files: BoundedTopK,
 }
 
-impl ScanProfile {
-    pub fn new(num_rules: usize) -> Self {
+impl Default for ScanProfile {
+    fn default() -> Self {
         Self {
-            rule_baseline: vec![0; num_rules],
+            enabled: false,
+            rule_baseline: Vec::new(),
             pattern_baseline: FxHashMap::default(),
-            offenders_per_rule: (0..num_rules)
-                .map(|_| BoundedTopK::new(TOP_K))
-                .collect(),
+            offenders_per_rule: Vec::new(),
             top_files: BoundedTopK::new(TOP_K),
         }
     }
+}
+
+impl ScanProfile {
+    /// Turns per-scan attribution on or off.
+    ///
+    /// When turning it on, the baselines are set to the current cumulative
+    /// counters, so time spent in earlier, unattributed scans is not charged
+    /// to the next labeled scan. Turning it off keeps what was recorded.
+    pub fn set_enabled(
+        &mut self,
+        yes: bool,
+        time_spent_in_rule: &[u64],
+        time_spent_in_pattern: &FxHashMap<PatternId, u64>,
+    ) {
+        if yes && !self.enabled {
+            self.rule_baseline = time_spent_in_rule.to_vec();
+            self.pattern_baseline.clone_from(time_spent_in_pattern);
+            if self.offenders_per_rule.len() != time_spent_in_rule.len() {
+                self.offenders_per_rule = (0..time_spent_in_rule.len())
+                    .map(|_| BoundedTopK::new(TOP_K))
+                    .collect();
+            }
+        }
+        self.enabled = yes;
+    }
+
+    /// Clears what was recorded, together with upstream's counters (which
+    /// the caller resets to zero). Keeps the enabled state.
+    pub fn clear(&mut self) {
+        self.rule_baseline.fill(0);
+        self.pattern_baseline.clear();
+        self.offenders_per_rule.iter_mut().for_each(BoundedTopK::clear);
+        self.top_files.clear();
+    }
 
     /// The scans where the rule at `rule_idx` spent the most time, sorted
-    /// descending by time.
+    /// descending by time. Empty if attribution was never enabled.
     pub fn top_offenders(&self, rule_idx: usize) -> Vec<FileTime> {
-        self.offenders_per_rule[rule_idx].sorted_snapshot()
+        self.offenders_per_rule
+            .get(rule_idx)
+            .map(BoundedTopK::sorted_snapshot)
+            .unwrap_or_default()
     }
 
     /// Up to `n` labeled scans with the longest wall-clock duration, sorted
@@ -61,7 +103,8 @@ impl ScanProfile {
         v
     }
 
-    /// Records the scan that just finished.
+    /// Records the scan that just finished. Does nothing while attribution
+    /// is disabled.
     ///
     /// `time_spent_in_rule` and `time_spent_in_pattern` are upstream's
     /// cumulative counters. The difference against the baselines is this
@@ -79,10 +122,17 @@ impl ScanProfile {
         rules: &[RuleInfo],
         time_spent_in_rule: &[u64],
         time_spent_in_pattern: &FxHashMap<PatternId, u64>,
-        label: Option<String>,
+        label: Option<&str>,
         scan_nanos: u64,
     ) {
+        if !self.enabled {
+            return;
+        }
+
         if let Some(label) = label {
+            // One shared allocation per scan, however many heaps keep it.
+            let label: Arc<str> = Arc::from(label);
+
             for (rule_idx, rule) in rules.iter().enumerate() {
                 // `saturating_sub` is defensive; current >= baseline in the
                 // well-formed case.
@@ -105,15 +155,14 @@ impl ScanProfile {
 
                 let rule_total = cond_delta + pat_delta;
                 if rule_total > 0 {
-                    self.offenders_per_rule[rule_idx].insert(
-                        Duration::from_nanos(rule_total),
-                        label.clone(),
-                    );
+                    self.offenders_per_rule[rule_idx]
+                        .insert(Duration::from_nanos(rule_total), &label);
                 }
             }
 
             if scan_nanos > 0 {
-                self.top_files.insert(Duration::from_nanos(scan_nanos), label);
+                self.top_files
+                    .insert(Duration::from_nanos(scan_nanos), &label);
             }
         }
 
@@ -138,14 +187,16 @@ pub struct FileTime {
     pub time: Duration,
 }
 
-/// A bounded top-K min-heap of `(Duration, String)` pairs, sorted descending
+/// A bounded top-K min-heap of `(Duration, label)` pairs, sorted descending
 /// by `Duration` when drained.
 ///
-/// Insertions past the capacity evict the smallest entry. Empty heaps do not
-/// allocate (matches the underlying `BinaryHeap` behavior).
+/// Labels are shared `Arc<str>`s: a scan that lands in many rules' heaps
+/// stores one string, not one copy per rule. Insertions past the capacity
+/// evict the smallest entry. Empty heaps do not allocate (matches the
+/// underlying `BinaryHeap` behavior).
 pub(crate) struct BoundedTopK {
     capacity: usize,
-    heap: BinaryHeap<Reverse<(Duration, String)>>,
+    heap: BinaryHeap<Reverse<(Duration, Arc<str>)>>,
 }
 
 impl BoundedTopK {
@@ -154,16 +205,22 @@ impl BoundedTopK {
     }
 
     /// Inserts `(time, label)`. If the heap is at capacity, evicts the
-    /// smallest entry when `time` is greater.
-    pub fn insert(&mut self, time: Duration, label: String) {
+    /// smallest entry when `time` is greater. The label is only cloned (a
+    /// reference count increment) when it is actually stored.
+    pub fn insert(&mut self, time: Duration, label: &Arc<str>) {
         if self.heap.len() < self.capacity {
-            self.heap.push(Reverse((time, label)));
+            self.heap.push(Reverse((time, label.clone())));
         } else if let Some(Reverse((min_time, _))) = self.heap.peek()
             && time > *min_time
         {
             self.heap.pop();
-            self.heap.push(Reverse((time, label)));
+            self.heap.push(Reverse((time, label.clone())));
         }
+    }
+
+    /// Removes every entry. Keeps the allocated capacity.
+    pub fn clear(&mut self) {
+        self.heap.clear();
     }
 
     /// Returns a sorted snapshot of the heap contents, descending by `time`.
@@ -173,7 +230,7 @@ impl BoundedTopK {
             .heap
             .iter()
             .map(|Reverse((time, label))| FileTime {
-                label: label.clone(),
+                label: label.to_string(),
                 time: *time,
             })
             .collect();
@@ -190,12 +247,16 @@ mod tests {
         Duration::from_millis(ms)
     }
 
+    fn insert(h: &mut BoundedTopK, time: Duration, label: &str) {
+        h.insert(time, &Arc::from(label));
+    }
+
     #[test]
     fn fewer_than_k_returns_all_sorted() {
         let mut h = BoundedTopK::new(5);
-        h.insert(d(100), "a".into());
-        h.insert(d(300), "b".into());
-        h.insert(d(200), "c".into());
+        insert(&mut h, d(100), "a");
+        insert(&mut h, d(300), "b");
+        insert(&mut h, d(200), "c");
         let v = h.sorted_snapshot();
         assert_eq!(v.len(), 3);
         assert_eq!(v[0].label, "b");
@@ -209,7 +270,7 @@ mod tests {
         for (label, ms) in
             [("a", 100), ("b", 50), ("c", 400), ("d", 200), ("e", 300)]
         {
-            h.insert(d(ms), label.into());
+            insert(&mut h, d(ms), label);
         }
         let v = h.sorted_snapshot();
         assert_eq!(v.len(), 3);
@@ -220,9 +281,9 @@ mod tests {
     #[test]
     fn equal_smallest_does_not_evict() {
         let mut h = BoundedTopK::new(2);
-        h.insert(d(100), "a".into());
-        h.insert(d(100), "b".into());
-        h.insert(d(100), "c".into()); // should NOT evict (strictly greater required)
+        insert(&mut h, d(100), "a");
+        insert(&mut h, d(100), "b");
+        insert(&mut h, d(100), "c"); // should NOT evict (strictly greater required)
         let v = h.sorted_snapshot();
         let labels: Vec<&str> = v.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels.len(), 2);
@@ -233,8 +294,8 @@ mod tests {
     #[test]
     fn snapshot_does_not_mutate() {
         let mut h = BoundedTopK::new(3);
-        h.insert(d(100), "a".into());
-        h.insert(d(200), "b".into());
+        insert(&mut h, d(100), "a");
+        insert(&mut h, d(200), "b");
         let first = h.sorted_snapshot();
         let second = h.sorted_snapshot();
         assert_eq!(first, second);

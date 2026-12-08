@@ -351,7 +351,7 @@ impl ScanContext<'_, '_> {
     pub(crate) fn clear_profiling_data(&mut self) {
         self.time_spent_in_rule.fill(0);
         self.time_spent_in_pattern.clear();
-        self.profile = ScanProfile::new(self.compiled_rules.num_rules());
+        self.profile.clear();
     }
 }
 
@@ -2625,7 +2625,7 @@ impl<'r> PinnedScanContext<'r> {
             #[cfg(feature = "rules-profiling")]
             last_executed_rule: None,
             #[cfg(feature = "rules-profiling")]
-            profile: ScanProfile::new(num_rules as usize),
+            profile: ScanProfile::default(),
             #[cfg(any(feature = "rules-profiling", feature = "logging"))]
             clock: quanta::Clock::new(),
         };
