@@ -1015,6 +1015,34 @@ fn rules_profiling() {
     assert_eq!(slowest_rules.len(), 0);
 }
 
+/// Returns the per-scan offenders recorded for the rule with the given index,
+/// bypassing the 100ms cumulative threshold that `Scanner::slowest_rules`
+/// applies.
+#[cfg(feature = "rules-profiling")]
+fn rule_offenders(
+    scanner: &Scanner,
+    rule_idx: usize,
+) -> Vec<crate::scanner::FileTime> {
+    scanner.ctx.get().top_offenders_per_rule[rule_idx].sorted_snapshot()
+}
+
+#[cfg(feature = "rules-profiling")]
+fn assert_sorted_descending(files: &[crate::scanner::FileTime]) {
+    for w in files.windows(2) {
+        assert!(w[0].time >= w[1].time, "entries not sorted descending");
+    }
+}
+
+#[test]
+fn scan_options_label_is_always_available() {
+    let rules = crate::compile(r#"rule t { condition: true }"#).unwrap();
+    let mut scanner = Scanner::new(&rules);
+    let results = scanner
+        .scan_with_options(b"foo", ScanOptions::new().label("x"))
+        .unwrap();
+    assert_eq!(results.matching_rules().len(), 1);
+}
+
 #[cfg(feature = "rules-profiling")]
 #[test]
 fn rules_profiling_per_file_offenders() {
@@ -1042,20 +1070,61 @@ fn rules_profiling_per_file_offenders() {
     let opts_c = crate::ScanOptions::new().label("medium");
     scanner.scan_with_options(&vec![0u8; 1024], opts_c).unwrap();
 
-    let slowest = scanner.slowest_rules(1);
-    assert_eq!(slowest.len(), 1);
-
+    let offenders = rule_offenders(&scanner, 0);
     let offender_labels: Vec<&str> =
-        slowest[0].top_offenders.iter().map(|f| f.label.as_str()).collect();
+        offenders.iter().map(|f| f.label.as_str()).collect();
 
+    assert_eq!(offenders.len(), 3);
     assert!(offender_labels.contains(&"fast"));
     assert!(offender_labels.contains(&"slow"));
     assert!(offender_labels.contains(&"medium"));
+    assert_sorted_descending(&offenders);
 
-    // Sorted descending by time.
-    for w in slowest[0].top_offenders.windows(2) {
-        assert!(w[0].time >= w[1].time);
+    // `slowest_rules` hides rules under 100ms cumulative, so whether it
+    // returns the rule depends on the host. When it does, it must expose
+    // the same offenders.
+    let slowest = scanner.slowest_rules(1);
+    if let Some(rule) = slowest.first() {
+        assert_eq!(rule.top_offenders.len(), offenders.len());
+        for (a, b) in rule.top_offenders.iter().zip(offenders.iter()) {
+            assert_eq!(a.label, b.label);
+        }
     }
+}
+
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn rules_profiling_slowest_files_are_wall_clock() {
+    let rules = crate::compile(
+        r#"
+    rule slow {
+      condition:
+        for any i in (0..200000) : (uint8(i % filesize) == 0xCC)
+    }
+    "#,
+    )
+    .unwrap();
+
+    let mut scanner = Scanner::new(&rules);
+    let opts = crate::ScanOptions::new().label("only");
+    scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
+
+    let offenders = rule_offenders(&scanner, 0);
+    assert_eq!(offenders.len(), 1);
+    assert_eq!(offenders[0].label, "only");
+
+    let files = scanner.slowest_files(10);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].label, "only");
+
+    // The wall-clock duration of the scan encloses the time spent in the
+    // rule.
+    assert!(
+        files[0].time >= offenders[0].time,
+        "scan time {:?} < rule time {:?}",
+        files[0].time,
+        offenders[0].time
+    );
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1120,20 +1189,13 @@ fn rules_profiling_clear_resets_offenders() {
     let opts = crate::ScanOptions::new().label("after_clear");
     scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
 
-    let slowest = scanner.slowest_rules(10);
-    // Slow rule may or may not have crossed the 100ms cumulative threshold
-    // post-clear depending on the host; if it has, only "after_clear"
-    // should appear.
-    for r in &slowest {
-        for offender in &r.top_offenders {
-            assert_ne!(offender.label, "before_clear");
-        }
-    }
+    let offenders = rule_offenders(&scanner, 0);
+    assert_eq!(offenders.len(), 1);
+    assert_eq!(offenders[0].label, "after_clear");
 
     let files = scanner.slowest_files(10);
-    for f in &files {
-        assert_ne!(f.label, "before_clear");
-    }
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].label, "after_clear");
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1159,38 +1221,23 @@ fn rules_profiling_top_k_eviction() {
         scanner.scan_with_options(&vec![0u8; size], opts).unwrap();
     }
 
-    let slowest = scanner.slowest_rules(1);
-    if slowest.is_empty() {
-        // Rule didn't cross the 100ms cumulative threshold — not a
-        // failure of this code, just an under-powered host. Skip.
-        return;
-    }
-
-    let offenders = &slowest[0].top_offenders;
-
     // The bound is the load-bearing property: 25 inserts must not yield
     // more than 10 retained entries. `BoundedTopK` unit tests
     // (`lib/src/scanner/profiling.rs`) verify that the *correct* 10 are
     // retained against known time values; here we only verify the bound.
-    assert!(
-        offenders.len() <= 10,
-        "heap exceeded capacity: {} entries",
-        offenders.len()
-    );
-    assert!(
-        !offenders.is_empty(),
-        "expected at least one offender when threshold crossed"
-    );
+    // Every scan has a non-zero duration, so the heaps end up full.
+    let offenders = rule_offenders(&scanner, 0);
+    assert_eq!(offenders.len(), 10);
+    let files = scanner.slowest_files(100);
+    assert_eq!(files.len(), 10);
 
     // All retained labels must come from this test's submissions.
-    for f in offenders {
+    for f in offenders.iter().chain(files.iter()) {
         assert!(f.label.starts_with("scan-"), "unexpected label: {}", f.label);
     }
 
-    // Sorted descending by time.
-    for w in offenders.windows(2) {
-        assert!(w[0].time >= w[1].time, "offenders not sorted descending");
-    }
+    assert_sorted_descending(&offenders);
+    assert_sorted_descending(&files);
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1215,12 +1262,13 @@ fn rules_profiling_unlabeled_scan_advances_baseline() {
     let opts = crate::ScanOptions::new().label("labeled_only");
     scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
 
-    let slowest = scanner.slowest_rules(1);
-    if slowest.is_empty() {
-        return; // host too fast to cross threshold
-    }
-    let offenders = &slowest[0].top_offenders;
-    assert!(offenders.iter().all(|f| f.label == "labeled_only"));
+    let offenders = rule_offenders(&scanner, 0);
+    assert_eq!(offenders.len(), 1);
+    assert_eq!(offenders[0].label, "labeled_only");
+
+    let files = scanner.slowest_files(10);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].label, "labeled_only");
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1248,14 +1296,13 @@ fn rules_profiling_scan_file_auto_labels_with_path() {
     let mut scanner = Scanner::new(&rules);
     scanner.scan_file(&path).unwrap();
 
-    let slowest = scanner.slowest_rules(1);
+    let offenders = rule_offenders(&scanner, 0);
+    let files = scanner.slowest_files(10);
     let expected = path.to_string_lossy().into_owned();
     let _ = std::fs::remove_file(&path);
 
-    if slowest.is_empty() {
-        return; // host did not cross 100ms cumulative threshold
-    }
-    assert!(slowest[0].top_offenders.iter().any(|f| f.label == expected));
+    assert!(offenders.iter().any(|f| f.label == expected));
+    assert!(files.iter().any(|f| f.label == expected));
 }
 
 #[test]

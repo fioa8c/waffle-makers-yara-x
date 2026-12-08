@@ -272,28 +272,28 @@ pub struct ScanContext<'r, 'd> {
     pub(crate) rule_execution_start_time: u64,
     /// The ID of the last rule whose condition was executed.
     #[cfg(feature = "rules-profiling")]
-    pub last_executed_rule: Option<RuleId>,
+    pub(crate) last_executed_rule: Option<RuleId>,
     /// Per-rule snapshot of `time_spent_in_rule` taken at the end of the
     /// previous scan; used to compute per-scan deltas.
     #[cfg(feature = "rules-profiling")]
-    pub time_spent_in_rule_baseline: Vec<u64>,
+    pub(crate) time_spent_in_rule_baseline: Vec<u64>,
     /// Per-pattern snapshot of `time_spent_in_pattern` taken at the end of
     /// the previous scan; used to compute per-scan deltas.
     #[cfg(feature = "rules-profiling")]
-    pub time_spent_in_pattern_baseline: FxHashMap<PatternId, u64>,
+    pub(crate) time_spent_in_pattern_baseline: FxHashMap<PatternId, u64>,
     /// One bounded top-K min-heap per rule, capacity 10. Each entry is a
     /// `(time spent on this scan, label)` pair. The inner heap does not
     /// allocate until the first insertion.
     #[cfg(feature = "rules-profiling")]
-    pub top_offenders_per_rule: Vec<BoundedTopK>,
+    pub(crate) top_offenders_per_rule: Vec<BoundedTopK>,
     /// Global bounded top-K min-heap (capacity 10) holding the labels of the
-    /// scans that took the most total time (sum of all per-rule deltas).
+    /// scans with the longest wall-clock duration.
     #[cfg(feature = "rules-profiling")]
-    pub top_files: BoundedTopK,
+    pub(crate) top_files: BoundedTopK,
     /// Label for the current/next scan. Set by `Scanner::scan_*` before the
     /// scan begins; consumed by `record_scan_attribution` at the end.
     #[cfg(feature = "rules-profiling")]
-    pub current_label: Option<String>,
+    pub(crate) current_label: Option<String>,
     /// Clock used for measuring the time spend on each pattern.
     #[cfg(any(feature = "rules-profiling", feature = "logging"))]
     pub(crate) clock: quanta::Clock,
@@ -310,7 +310,7 @@ impl ScanContext<'_, '_> {
     ///
     /// Calling this does not modify any internal state. To reset profiling
     /// data use [`ScanContext::clear_profiling_data`].
-    pub fn slowest_rules(&self, n: usize) -> Vec<ProfilingData<'_>> {
+    pub(crate) fn slowest_rules(&self, n: usize) -> Vec<ProfilingData<'_>> {
         debug_assert_eq!(
             self.compiled_rules.num_rules(),
             self.time_spent_in_rule.len()
@@ -369,9 +369,9 @@ impl ScanContext<'_, '_> {
         result
     }
 
-    /// Returns up to `n` labeled scans that took the most cumulative time
-    /// across all rules. Does not modify internal state.
-    pub fn slowest_files(
+    /// Returns up to `n` labeled scans with the longest wall-clock duration.
+    /// Does not modify internal state.
+    pub(crate) fn slowest_files(
         &self,
         n: usize,
     ) -> Vec<crate::scanner::profiling::FileTime> {
@@ -397,22 +397,23 @@ impl ScanContext<'_, '_> {
     /// `current_label`, then advances baselines so the next scan computes
     /// fresh deltas. If `current_label` is `None`, only baselines are
     /// advanced (scan is not attributed to any label).
-    pub fn record_scan_attribution(&mut self) {
+    ///
+    /// `scan_nanos` is the wall-clock duration of the whole scan, which is
+    /// what the global slowest-files heap records. It is deliberately not the
+    /// sum of per-rule times: patterns shared by several rules would be
+    /// counted more than once, and pattern search and module parsing time
+    /// would be missing.
+    pub(crate) fn record_scan_attribution(&mut self, scan_nanos: u64) {
         // Always advance baselines, even when there is no label, so a
         // subsequent labeled scan computes the right delta.
         let label = self.current_label.take();
 
         if let Some(label) = label {
-            // Sum of all per-rule deltas (condition + pattern matching)
-            // for the global slowest-files heap.
-            let mut total_for_scan: u64 = 0;
-
             for (rule_id, rule) in
                 self.compiled_rules.rules().iter().enumerate()
             {
-                // `saturating_sub` defends against a stale baseline (e.g.,
-                // if `clear_profiling_data` reset the counters but not the
-                // baseline). In the well-formed case, current >= baseline.
+                // `saturating_sub` is defensive; current >= baseline in the
+                // well-formed case.
                 let cond_delta = self.time_spent_in_rule[rule_id]
                     .saturating_sub(self.time_spent_in_rule_baseline[rule_id]);
 
@@ -438,12 +439,10 @@ impl ScanContext<'_, '_> {
                         label.clone(),
                     );
                 }
-                total_for_scan += rule_total;
             }
 
-            if total_for_scan > 0 {
-                self.top_files
-                    .insert(Duration::from_nanos(total_for_scan), label);
+            if scan_nanos > 0 {
+                self.top_files.insert(Duration::from_nanos(scan_nanos), label);
             }
         }
 
