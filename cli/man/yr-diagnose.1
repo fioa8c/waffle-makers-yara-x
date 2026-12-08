@@ -1,0 +1,87 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH YR-DIAGNOSE 1 "" YARA-X "User Commands"
+.SH NAME
+yr\-diagnose \- Explain why patterns are slow
+.SH SYNOPSIS
+\fByr diagnose\fR [\fB\-\-all\-patterns\fR] [\fB\-d\fR|\fB\-\-define\fR] [\fB\-w\fR|\fB\-\-disable\-warnings\fR] [\fB\-\-ignore\-invalid\-rules\fR] [\fB\-I\fR|\fB\-\-ignore\-module\fR] [\fB\-\-include\-dir\fR] [\fB\-\-output\-format\fR] [\fB\-\-path\-as\-namespace\fR] [\fB\-\-relaxed\-re\-syntax\fR] [\fB\-\-scan\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fI[NAMESPACE:]RULES_PATH\fR>
+.SH DESCRIPTION
+Compiles the rules with diagnostics collection enabled and reports, for each slow pattern, which heuristic flagged it, the atoms extracted from it, the sub\-expression that hurts atom extraction, and a fix suggestion.
+.SH OPTIONS
+.TP
+\fB\-\-all\-patterns\fR
+Report every analyzed pattern, not only slow ones
+.TP
+\fB\-d\fR, \fB\-\-define\fR \fI<VAR=VALUE>\fR
+Define external variable
+
+Examples:
+
+.nf
+\-\-define some_int=1
+\-\-define some_float=3.14
+\-\-define some_bool=true
+\-\-define some_str=\\"foobar\\"
+.fi
+.TP
+\fB\-w\fR, \fB\-\-disable\-warnings\fR[=\fI<WARNING_ID>...\fR]
+Disable warnings
+
+When used alone all warnings are disabled. It can receive a comma\-separated
+list of with the names of the warnings to disable.
+
+Examples:
+
+.nf
+\-\-disable\-warnings
+\-\-disable\-warnings=slow_pattern
+\-\-disable\-warnings=slow_rules,redundant_modifier
+\-\-disable\-warnings=slow_rules \-\-disable\-warnings=redundant_modifier
+.fi
+.TP
+\fB\-\-ignore\-invalid\-rules\fR
+Ignore rules that fail to compile and continue with the valid ones
+.TP
+\fB\-I\fR, \fB\-\-ignore\-module\fR \fI<MODULE>\fR
+Ignore rules that use the specified module
+
+Rules that use the specified module will be ignored, as well as any rules that
+depends directly or indirectly on such rules.
+
+This option can be used more than once for ignored different modules.
+.TP
+\fB\-\-include\-dir\fR \fI<PATH>\fR
+Directory in which to search for included files
+
+If not given, the current working directory is used. May be specified multiple
+times; directories will be searched in order.
+.TP
+\fB\-\-output\-format\fR \fI<FORMAT>\fR [default: text]
+Output format
+.br
+
+.br
+\fIPossible values:\fR
+.RS 14
+.IP \(bu 2
+text
+.IP \(bu 2
+json
+.RE
+.TP
+\fB\-\-path\-as\-namespace\fR
+Use file path as rule namespace
+.TP
+\fB\-\-relaxed\-re\-syntax\fR
+Use a more relaxed syntax check while parsing regular expressions
+.TP
+\fB\-\-scan\fR \fI<SAMPLE_PATH>\fR
+Scan a sample file or directory and report per\-rule timing alongside the static findings. With \-\-output\-format=json the output becomes a single object with the keys `patterns` (the usual array) and `slowest_rules`. Requires a build with profiling support
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help (see a summary with \*(Aq\-h\*(Aq)
+.TP
+<\fI[NAMESPACE:]RULES_PATH\fR>
+Path to a YARA source file or directory (optionally prefixed with a namespace)
+.SH "SEE ALSO"
+\fByr\fR(1)

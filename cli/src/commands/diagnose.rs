@@ -1,7 +1,10 @@
+use std::collections::HashMap;
 use std::fs;
 #[cfg(feature = "rules-profiling")]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "rules-profiling")]
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, arg};
@@ -21,8 +24,7 @@ use crate::config::Config;
 use crate::walk::Walker;
 
 pub fn diagnose() -> Command {
-    #[allow(unused_mut)]
-    let mut cmd = super::command("diagnose")
+    super::command("diagnose")
         .about("Explain why patterns are slow")
         .long_about(
             "Compiles the rules with diagnostics collection enabled and \
@@ -46,30 +48,70 @@ pub fn diagnose() -> Command {
                     .help("Output format")
                     .value_parser(["text", "json"])
                     .default_value("text"),
+                // Always defined so the CLI (and the generated man pages)
+                // don't depend on the `rules-profiling` feature; `exec_diagnose`
+                // reports an error if it's used without that feature.
+                arg!(--"scan" <SAMPLE_PATH>)
+                    .help(
+                        "Scan a sample file or directory and report per-rule \
+                         timing alongside the static findings. With \
+                         --output-format=json the output becomes a single \
+                         object with the keys `patterns` (the usual array) \
+                         and `slowest_rules`. Requires a build with \
+                         profiling support",
+                    )
+                    .value_parser(clap::value_parser!(PathBuf)),
             ],
-        ));
-
-    #[cfg(feature = "rules-profiling")]
-    {
-        cmd = cmd.arg(
-            clap::arg!(--"scan" <SAMPLE_PATH>)
-                .help(
-                    "Scan a sample file or directory and report per-rule \
-                     timing alongside the static findings",
-                )
-                .value_parser(clap::value_parser!(PathBuf)),
-        );
-    }
-    cmd
+        ))
 }
 
-/// A source file that was fed to the compiler, paired with the cumulative
-/// number of diagnostics records that existed right after compiling it.
-/// Used to map a record index back to the file it came from.
-struct CompiledSource {
-    path: PathBuf,
-    content: String,
-    diags_so_far: usize,
+/// Resolves the text of the source file a diagnostics record refers to.
+///
+/// Each record carries the origin of the file its span is relative to. For
+/// the top-level files passed to the compiler the text is already known; for
+/// files pulled in by `include` it is read from disk on first use. Results
+/// (including failures) are cached.
+struct SourceResolver {
+    cache: HashMap<String, Option<String>>,
+}
+
+impl SourceResolver {
+    fn new() -> Self {
+        Self { cache: HashMap::new() }
+    }
+
+    /// Registers the already-known text of a top-level source.
+    fn add(&mut self, origin: String, content: String) {
+        self.cache.insert(origin, Some(content));
+    }
+
+    fn content(&mut self, origin: &str) -> Option<&str> {
+        self.cache
+            .entry(origin.to_string())
+            .or_insert_with(|| fs::read_to_string(origin).ok())
+            .as_deref()
+    }
+}
+
+/// Where a diagnostics record points to. `line_col` and `text` are `None`
+/// when the source file can't be resolved or the span doesn't fit in it.
+struct Location {
+    file: Option<String>,
+    line_col: Option<(usize, usize)>,
+    text: Option<String>,
+}
+
+fn locate(resolver: &mut SourceResolver, d: &PatternDiagnostics) -> Location {
+    let file = d.origin.clone();
+    let content = file.as_deref().and_then(|origin| resolver.content(origin));
+    let (line_col, text) = match content {
+        Some(content) => (
+            line_col(content, d.span.start()),
+            content.get(d.span.start()..d.span.end()).map(str::to_string),
+        ),
+        None => (None, None),
+    };
+    Location { file, line_col, text }
 }
 
 pub fn exec_diagnose(
@@ -80,6 +122,15 @@ pub fn exec_diagnose(
         .get_many::<(Option<String>, PathBuf)>("[NAMESPACE:]RULES_PATH")
         .unwrap();
     let all_patterns = args.get_flag("all-patterns");
+
+    if args.contains_id("scan") && !cfg!(feature = "rules-profiling") {
+        bail!(
+            "{} requires that YARA-X is built with profiling support.\n\nUse {}.",
+            Paint::bold("--scan"),
+            Paint::cyan("`cargo build --release --features=rules-profiling`")
+        );
+    }
+
     let json_output =
         args.get_one::<String>("output-format").unwrap() == "json";
 
@@ -87,7 +138,7 @@ pub fn exec_diagnose(
     let mut compiler = create_compiler(external_vars, args, config)?;
     compiler.collect_pattern_diagnostics(true);
 
-    let mut sources: Vec<CompiledSource> = Vec::new();
+    let mut resolver = SourceResolver::new();
 
     for (namespace, path) in rules_path {
         let mut w = Walker::path(path);
@@ -103,21 +154,18 @@ pub fn exec_diagnose(
                         format!("can not read `{}`", file_path.display())
                     })?;
 
+                let origin = file_path.to_string_lossy().into_owned();
+
                 let src = SourceCode::from(content.as_bytes())
-                    .with_origin(file_path.as_os_str().to_str().unwrap());
+                    .with_origin(origin.as_str());
 
                 if args.get_flag("path-as-namespace") {
-                    compiler
-                        .new_namespace(file_path.to_string_lossy().as_ref());
+                    compiler.new_namespace(&origin);
                 }
 
                 let _ = compiler.add_source(src);
 
-                sources.push(CompiledSource {
-                    path: file_path.into(),
-                    content,
-                    diags_so_far: compiler.pattern_diagnostics().len(),
-                });
+                resolver.add(origin, content);
 
                 Ok(())
             },
@@ -137,16 +185,42 @@ pub fn exec_diagnose(
     let diags: Vec<PatternDiagnostics> =
         compiler.pattern_diagnostics().to_vec();
 
-    let selected: Vec<(usize, &PatternDiagnostics)> = diags
+    let selected: Vec<&PatternDiagnostics> = diags
         .iter()
-        .enumerate()
-        .filter(|(_, d)| all_patterns || d.slow_reason.is_some())
+        .filter(|d| all_patterns || d.slow_reason.is_some())
         .collect();
 
     if json_output {
-        print_json(&selected, &sources);
+        let entries = json_entries(&selected, &mut resolver);
+
+        #[cfg(feature = "rules-profiling")]
+        if let Some(sample_path) = args.get_one::<PathBuf>("scan") {
+            // With `--scan` the output is a single JSON object, so it
+            // remains valid JSON when per-rule timing is included.
+            let timings = scan_sample(compiler, sample_path)?;
+            let slowest_rules: Vec<serde_json::Value> = timings
+                .iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "namespace": t.namespace,
+                        "rule": t.rule,
+                        "total_time_ns": nanos(t.condition + t.patterns),
+                        "condition_exec_time_ns": nanos(t.condition),
+                        "pattern_matching_time_ns": nanos(t.patterns),
+                        "slow_patterns": slow_idents(&diags, &t.rule),
+                    })
+                })
+                .collect();
+            print_json_value(&serde_json::json!({
+                "patterns": entries,
+                "slowest_rules": slowest_rules,
+            }));
+            return Ok(());
+        }
+
+        print_json_value(&serde_json::Value::Array(entries));
     } else {
-        print_text(&selected, &sources);
+        print_text(&selected, &mut resolver);
         let num_slow =
             diags.iter().filter(|d| d.slow_reason.is_some()).count();
         println!(
@@ -154,23 +228,46 @@ pub fn exec_diagnose(
             num_slow,
             diags.len()
         );
-    }
 
-    #[cfg(feature = "rules-profiling")]
-    if let Some(sample_path) = args.get_one::<PathBuf>("scan") {
-        scan_and_report(compiler, sample_path, &diags)?;
+        #[cfg(feature = "rules-profiling")]
+        if let Some(sample_path) = args.get_one::<PathBuf>("scan") {
+            let timings = scan_sample(compiler, sample_path)?;
+            print_scan_text(sample_path, &timings, &diags);
+        }
     }
 
     Ok(())
 }
 
-/// Returns the 1-based (line, column) of a byte offset within `content`.
-fn line_col(content: &str, offset: usize) -> (usize, usize) {
-    let offset = offset.min(content.len());
-    let before = &content[..offset];
-    let line = before.matches('\n').count() + 1;
-    let line_start = before.rfind('\n').map(|p| p + 1).unwrap_or(0);
-    (line, offset - line_start + 1)
+fn print_json_value(value: &serde_json::Value) {
+    println!("{}", serde_json::to_string_pretty(value).unwrap());
+}
+
+/// Returns the 1-based (line, column) of a byte offset within `content`, or
+/// `None` if the offset is out of range.
+fn line_col(content: &str, offset: usize) -> Option<(usize, usize)> {
+    let before = content.as_bytes().get(..offset)?;
+    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
+    let line_start =
+        before.iter().rposition(|&b| b == b'\n').map(|p| p + 1).unwrap_or(0);
+    Some((line, offset - line_start + 1))
+}
+
+/// Culprits with their rendered text deduplicated, preserving order.
+fn unique_culprits(d: &PatternDiagnostics) -> Vec<&Culprit> {
+    let mut seen = Vec::new();
+    d.culprits
+        .iter()
+        .filter(|c| {
+            let text = culprit_text(c);
+            if seen.contains(&text) {
+                false
+            } else {
+                seen.push(text);
+                true
+            }
+        })
+        .collect()
 }
 
 fn verdict(d: &PatternDiagnostics) -> String {
@@ -355,55 +452,36 @@ fn atoms_line(stats: &AtomStats) -> String {
 }
 
 fn print_text(
-    selected: &[(usize, &PatternDiagnostics)],
-    sources: &[CompiledSource],
+    selected: &[&PatternDiagnostics],
+    resolver: &mut SourceResolver,
 ) {
-    let file_for = |idx: usize| -> &CompiledSource {
-        sources
-            .iter()
-            .find(|s| idx < s.diags_so_far)
-            .expect("diagnostic index has no source file")
-    };
-
-    for (idx, d) in selected {
-        let src = file_for(*idx);
-        let start = d.span.start();
-        let end = d.span.end().min(src.content.len());
-        let (line, col) = line_col(&src.content, start);
+    for d in selected {
+        let loc = locate(resolver, d);
         let status = if d.slow_reason.is_some() {
             "SLOW".paint(Red).bold().to_string()
         } else {
             "OK".paint(Cyan).to_string()
         };
+        let file = loc.file.as_deref().unwrap_or("<unknown file>");
+        let position = match loc.line_col {
+            Some((line, col)) => format!("{file}:{line}:{col}"),
+            None => file.to_string(),
+        };
         println!(
-            "rule {} — {} is {}    {}:{}:{}",
+            "rule {} — {} is {}    {}",
             d.rule_name.bold(),
             d.pattern_ident.bold(),
             status,
-            src.path.display(),
-            line,
-            col
+            position
         );
-        println!("  pattern : {}", &src.content[start..end]);
+        if let Some(text) = &loc.text {
+            println!("  pattern : {text}");
+        }
         println!("  verdict : {}", verdict(d));
         if let Some(stats) = &d.atom_stats {
             println!("  atoms   : {}", atoms_line(stats));
         }
-        let mut seen = Vec::new();
-        let culprits: Vec<&Culprit> = d
-            .culprits
-            .iter()
-            .filter(|c| {
-                let text = culprit_text(c);
-                if seen.contains(&text) {
-                    false
-                } else {
-                    seen.push(text);
-                    true
-                }
-            })
-            .collect();
-        for culprit in culprits {
+        for culprit in unique_culprits(d) {
             println!("  culprit : {}", culprit_text(culprit));
             println!("  suggest : {}", culprit_suggestion(culprit));
         }
@@ -416,44 +494,22 @@ fn print_text(
     }
 }
 
-fn print_json(
-    selected: &[(usize, &PatternDiagnostics)],
-    sources: &[CompiledSource],
-) {
-    let file_for = |idx: usize| -> &CompiledSource {
-        sources
-            .iter()
-            .find(|s| idx < s.diags_so_far)
-            .expect("diagnostic index has no source file")
-    };
-    let entries: Vec<serde_json::Value> = selected
+fn json_entries(
+    selected: &[&PatternDiagnostics],
+    resolver: &mut SourceResolver,
+) -> Vec<serde_json::Value> {
+    selected
         .iter()
-        .map(|(idx, d)| {
-            let src = file_for(*idx);
-            let start = d.span.start();
-            let end = d.span.end().min(src.content.len());
-            let (line, col) = line_col(&src.content, start);
-            let mut seen = Vec::new();
-            let culprits: Vec<&Culprit> = d
-                .culprits
-                .iter()
-                .filter(|c| {
-                    let text = culprit_text(c);
-                    if seen.contains(&text) {
-                        false
-                    } else {
-                        seen.push(text);
-                        true
-                    }
-                })
-                .collect();
+        .map(|d| {
+            let loc = locate(resolver, d);
+            let culprits = unique_culprits(d);
             serde_json::json!({
                 "rule": d.rule_name,
                 "pattern": d.pattern_ident,
-                "file": src.path.display().to_string(),
-                "line": line,
-                "column": col,
-                "source": &src.content[start..end],
+                "file": loc.file,
+                "line": loc.line_col.map(|(line, _)| line),
+                "column": loc.line_col.map(|(_, col)| col),
+                "source": loc.text,
                 "slow": d.slow_reason.is_some(),
                 "verdict": verdict(d),
                 "atoms": d.atom_stats.as_ref().map(|s| serde_json::json!({
@@ -474,22 +530,49 @@ fn print_json(
                     .map(|r| reason_suggestion(r)),
             })
         })
-        .collect();
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::Value::Array(entries))
-            .unwrap()
-    );
+        .collect()
+}
+
+/// Cumulative time spent by a rule while scanning the `--scan` samples.
+#[cfg(feature = "rules-profiling")]
+struct RuleTiming {
+    namespace: String,
+    rule: String,
+    condition: Duration,
+    patterns: Duration,
 }
 
 #[cfg(feature = "rules-profiling")]
-fn scan_and_report(
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Identifiers of the statically-flagged slow patterns of `rule`.
+// TODO(namespace-join): PatternDiagnostics lacks a namespace field;
+// same-named rules in different namespaces may cross-attribute findings.
+#[cfg(feature = "rules-profiling")]
+fn slow_idents<'a>(
+    diags: &'a [PatternDiagnostics],
+    rule: &str,
+) -> Vec<&'a str> {
+    let mut idents: Vec<&str> = diags
+        .iter()
+        .filter(|d| d.rule_name == rule && d.slow_reason.is_some())
+        .map(|d| d.pattern_ident.as_str())
+        .collect();
+    idents.sort_unstable();
+    idents.dedup();
+    idents
+}
+
+/// Scans `sample_path` with the compiled rules and returns the (up to 20)
+/// slowest rules. Only rules above the profiler's 100ms cumulative
+/// threshold are returned.
+#[cfg(feature = "rules-profiling")]
+fn scan_sample(
     compiler: yara_x::Compiler,
     sample_path: &Path,
-    diags: &[PatternDiagnostics],
-) -> anyhow::Result<()> {
-    use std::time::Duration;
-
+) -> anyhow::Result<Vec<RuleTiming>> {
     let rules = compiler.build();
     let mut scanner = yara_x::Scanner::new(&rules);
 
@@ -505,21 +588,39 @@ fn scan_and_report(
         Err,
     )?;
 
-    let slowest = scanner.slowest_rules(20);
+    Ok(scanner
+        .slowest_rules(20)
+        .into_iter()
+        .map(|p| RuleTiming {
+            namespace: p.namespace.to_string(),
+            rule: p.rule.to_string(),
+            condition: p.condition_exec_time,
+            patterns: p.pattern_matching_time,
+        })
+        .collect())
+}
 
-    if slowest.is_empty() {
-        println!("no profiling data collected");
-        return Ok(());
+#[cfg(feature = "rules-profiling")]
+fn print_scan_text(
+    sample_path: &Path,
+    timings: &[RuleTiming],
+    diags: &[PatternDiagnostics],
+) {
+    if timings.is_empty() {
+        println!(
+            "no rule exceeded the 100ms profiling threshold while \
+             scanning `{}`",
+            sample_path.display()
+        );
+        return;
     }
 
-    let total: Duration = slowest
-        .iter()
-        .map(|p| p.condition_exec_time + p.pattern_matching_time)
-        .sum();
+    let total: Duration =
+        timings.iter().map(|t| t.condition + t.patterns).sum();
 
     println!("slowest rules while scanning `{}`:", sample_path.display());
-    for p in &slowest {
-        let rule_time = p.condition_exec_time + p.pattern_matching_time;
+    for t in timings {
+        let rule_time = t.condition + t.patterns;
         let pct = if total.as_nanos() > 0 {
             rule_time.as_nanos() as f64 / total.as_nanos() as f64 * 100.0
         } else {
@@ -528,33 +629,17 @@ fn scan_and_report(
         println!(
             "rule {}:{} — {:.2?} ({:.0}% of top-20 time; condition \
              {:.2?}, patterns {:.2?})",
-            p.namespace,
-            p.rule,
-            rule_time,
-            pct,
-            p.condition_exec_time,
-            p.pattern_matching_time,
+            t.namespace, t.rule, rule_time, pct, t.condition, t.patterns,
         );
-        let mut slow_idents: Vec<&str> = diags
-            .iter()
-            // TODO(namespace-join): PatternDiagnostics lacks a namespace
-            // field; same-named rules in different namespaces may
-            // cross-attribute findings here.
-            .filter(|d| d.rule_name == p.rule && d.slow_reason.is_some())
-            .map(|d| d.pattern_ident.as_str())
-            .collect();
-        slow_idents.sort_unstable();
-        slow_idents.dedup();
-        if !slow_idents.is_empty() {
+        let idents = slow_idents(diags, &t.rule);
+        if !idents.is_empty() {
             println!(
                 "  statically-flagged slow patterns in this rule: {} \
                  (details above)",
-                slow_idents.join(", ")
+                idents.join(", ")
             );
         }
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

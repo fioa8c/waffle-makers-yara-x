@@ -35,6 +35,12 @@ pub struct PatternDiagnostics {
     pub pattern_ident: String,
     /// Span of the pattern declaration in the source file.
     pub span: Span,
+    /// Origin of the source file that `span` is relative to, as given to
+    /// [`crate::SourceCode::with_origin`]. For files pulled in by `include`
+    /// this is the path of the included file as resolved by the compiler (it
+    /// may be relative to the working directory), not the top-level one.
+    /// `None` if the source was added without an origin.
+    pub origin: Option<String>,
     /// Why the pattern is slow. `None` means the pattern is not slow.
     pub slow_reason: Option<SlowReason>,
     /// Statistics about the atoms extracted from the pattern. `None` for
@@ -183,6 +189,7 @@ mod tests {
     use super::PatternDiagnostics;
     use super::SlowReason;
     use crate::Compiler;
+    use crate::SourceCode;
 
     fn diagnostics_for(src: &str) -> Vec<PatternDiagnostics> {
         let mut compiler = Compiler::new();
@@ -209,6 +216,56 @@ mod tests {
         assert_eq!(stats.min_len, 2);
         assert_eq!(stats.max_len, 2);
         assert_eq!(stats.samples.len(), super::MAX_SAMPLE_ATOMS);
+    }
+
+    #[test]
+    fn records_origin() {
+        let mut compiler = Compiler::new();
+        compiler.collect_pattern_diagnostics(true);
+        compiler
+            .add_source(
+                SourceCode::from(
+                    r#"rule test { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+                )
+                .with_origin("top.yar"),
+            )
+            .unwrap();
+        assert_eq!(compiler.pattern_diagnostics().len(), 1);
+        assert_eq!(
+            compiler.pattern_diagnostics()[0].origin.as_deref(),
+            Some("top.yar")
+        );
+
+        // Without an origin the field is `None`.
+        assert_eq!(
+            diagnostics_for(
+                "rule t { strings: $a = /[A-Za-z]{2,}/ condition: $a }"
+            )[0]
+            .origin,
+            None
+        );
+    }
+
+    #[test]
+    fn records_origin_of_included_file() {
+        let mut compiler = Compiler::new();
+        compiler.collect_pattern_diagnostics(true);
+        compiler
+            .add_include_dir("src/compiler/tests/testdata/includes")
+            .add_source(
+                SourceCode::from(r#"include "included_slow.yar""#)
+                    .with_origin("top.yar"),
+            )
+            .unwrap();
+        let diags = compiler.pattern_diagnostics();
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].rule_name, "included_slow");
+        // The origin refers to the included file, not to the top-level one.
+        let origin = diags[0].origin.as_deref().unwrap();
+        assert!(
+            origin.ends_with("includes/included_slow.yar"),
+            "unexpected origin: {origin}"
+        );
     }
 
     #[test]
