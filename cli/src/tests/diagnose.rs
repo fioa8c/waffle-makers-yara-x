@@ -142,6 +142,61 @@ fn diagnose_json_output() {
     assert_eq!(entries[0]["pattern"], "$a");
     assert_eq!(entries[0]["slow"], true);
     assert_eq!(entries[0]["atoms"]["count"], 2704);
+    assert_eq!(entries[0]["namespace"], "default");
+}
+
+/// Same-named rules in different namespaces stay apart, and a slow pattern
+/// shared by two rules is reported for both, even though it is compiled
+/// once.
+#[test]
+fn diagnose_reports_namespaces_and_shared_patterns() {
+    let temp_dir = TempDir::new().unwrap();
+    let first = temp_dir.child("first.yar");
+    first
+        .write_str(
+            r#"rule same { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
+        )
+        .unwrap();
+    let second = temp_dir.child("second.yar");
+    second
+        .write_str(
+            r#"rule same { strings: $b = /[A-Za-z]{2,}/ condition: $b }"#,
+        )
+        .unwrap();
+
+    let output = Command::new(cargo_bin!("yr"))
+        .arg("diagnose")
+        .arg("--output-format=json")
+        .arg("--path-as-namespace")
+        .arg(first.path())
+        .arg(second.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&output).expect("output is valid JSON");
+    let mut keys: Vec<(String, String)> = parsed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert_eq!(e["slow"], true);
+            let ns = e["namespace"].as_str().unwrap();
+            let file_name = ns.rsplit(['/', '\\']).next().unwrap();
+            (file_name.to_string(), e["pattern"].as_str().unwrap().to_string())
+        })
+        .collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            ("first.yar".to_string(), "$a".to_string()),
+            ("second.yar".to_string(), "$b".to_string()),
+        ]
+    );
 }
 
 /// Records produced while compiling an included file carry spans relative to

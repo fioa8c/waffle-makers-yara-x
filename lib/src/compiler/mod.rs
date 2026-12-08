@@ -1865,6 +1865,7 @@ impl Compiler<'_> {
                     && Self::is_slow_pattern_bytes(literal_bytes)
                 {
                     self.pattern_diagnostics.record_common_byte_repetition(
+                        self.ident_pool.get(self.current_namespace.ident_id),
                         rule.identifier.name,
                         pat.identifier().name,
                         pat.span(),
@@ -2110,6 +2111,13 @@ impl Compiler<'_> {
             });
 
             pattern_ids.push(pattern_id);
+            self.pattern_diagnostics.declare_pattern(
+                self.ident_pool.get(self.current_namespace.ident_id),
+                rule.identifier.name,
+                pattern_id,
+                pattern.identifier().name,
+                pattern.span(),
+            );
         }
 
         // The RuleId for the new rule is current length of `self.rules`. The
@@ -2140,10 +2148,8 @@ impl Compiler<'_> {
         {
             if pending_patterns.contains(pattern_id) {
                 let pattern_span = pattern.span().clone();
-                self.pattern_diagnostics.begin_pattern(
-                    rule.identifier.name,
-                    pattern.identifier().name,
-                );
+                self.pattern_diagnostics
+                    .begin_pattern(*pattern_id, pattern.identifier().name);
                 match pattern.into_pattern() {
                     Pattern::Text(pattern) => {
                         self.c_literal_pattern(*pattern_id, pattern);
@@ -2175,7 +2181,7 @@ impl Compiler<'_> {
                 pending_patterns.remove(pattern_id);
             }
         }
-        self.pattern_diagnostics.end_patterns();
+        self.pattern_diagnostics.end_patterns(&self.report_builder);
 
         // The last step is emitting the WASM code corresponding to the rule's
         // condition. This is done after every fallible function has been called
