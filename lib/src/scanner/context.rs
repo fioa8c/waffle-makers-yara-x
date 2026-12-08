@@ -330,7 +330,7 @@ impl ScanContext<'_, '_> {
                 }
             }
 
-            // Don't track rules that took less than 100ms cumulative.
+            // Don't track rules that took less 100ms.
             if condition_exec_time + pattern_matching_time > 100_000_000 {
                 let namespace = self
                     .compiled_rules
@@ -338,7 +338,7 @@ impl ScanContext<'_, '_> {
                     .get(rule.namespace_ident_id)
                     .unwrap();
 
-                let rule_name = self
+                let rule = self
                     .compiled_rules
                     .ident_pool()
                     .get(rule.ident_id)
@@ -346,7 +346,7 @@ impl ScanContext<'_, '_> {
 
                 result.push(ProfilingData {
                     namespace,
-                    rule: rule_name,
+                    rule,
                     condition_exec_time: Duration::from_nanos(
                         *condition_exec_time,
                     ),
@@ -359,6 +359,8 @@ impl ScanContext<'_, '_> {
             }
         }
 
+        // Sort the results by the time spent on each rule, in descending
+        // order.
         result.sort_by(|a, b| {
             let a_time = a.pattern_matching_time + a.condition_exec_time;
             let b_time = b.pattern_matching_time + b.condition_exec_time;
