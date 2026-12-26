@@ -152,12 +152,6 @@ struct ProfilingData {
 }
 
 #[cfg(feature = "rules-profiling")]
-struct FileProfilingData {
-    pub label: String,
-    pub total_time: Duration,
-}
-
-#[cfg(feature = "rules-profiling")]
 impl From<yara_x::ProfilingData<'_>> for ProfilingData {
     fn from(value: yara_x::ProfilingData) -> Self {
         Self {
@@ -169,13 +163,6 @@ impl From<yara_x::ProfilingData<'_>> for ProfilingData {
                 + value.pattern_matching_time,
             top_offenders: value.top_offenders,
         }
-    }
-}
-
-#[cfg(feature = "rules-profiling")]
-impl From<yara_x::FileTime> for FileProfilingData {
-    fn from(value: yara_x::FileTime) -> Self {
-        Self { label: value.label, total_time: value.time }
     }
 }
 
@@ -373,7 +360,7 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
     #[cfg(feature = "rules-profiling")]
     let slowest_rules: Mutex<Vec<ProfilingData>> = Mutex::new(Vec::new());
     #[cfg(feature = "rules-profiling")]
-    let slowest_files: Mutex<Vec<FileProfilingData>> = Mutex::new(Vec::new());
+    let slowest_files: Mutex<Vec<FileTime>> = Mutex::new(Vec::new());
 
     w.walk(
         state,
@@ -518,14 +505,12 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
                 }
                 drop(mer);
 
-                let mut files = slowest_files.lock().unwrap();
-                files.extend(scanner.slowest_files(10).into_iter().map(Into::into));
-                // Trim to bound growth; the final sort and truncate happen
-                // once after the walk.
-                if files.len() > 1000 {
-                    files.sort_by_key(|f| Reverse(f.total_time));
-                    files.truncate(100);
-                }
+                // At most 10 files per thread; the final sort and truncate
+                // happen once after the walk.
+                slowest_files
+                    .lock()
+                    .unwrap()
+                    .extend(scanner.slowest_files(10));
             }
         },
         // Walk done.
@@ -606,7 +591,7 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
 
         let mut files = slowest_files.lock().unwrap();
         if !files.is_empty() {
-            files.sort_by_key(|f| Reverse(f.total_time));
+            files.sort_by_key(|f| Reverse(f.time));
             files.truncate(10);
             println!("\n{}", "Slowest files:".paint(Red).bold());
             for f in files.iter() {
@@ -614,7 +599,7 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
                     r#"
 * file                 : {}
   TOTAL                : {:?}"#,
-                    f.label, f.total_time
+                    f.label, f.time
                 );
             }
         }

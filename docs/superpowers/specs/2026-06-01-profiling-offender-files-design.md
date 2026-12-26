@@ -1,6 +1,7 @@
 # Profiling: report the file offenders behind slow rules
 
-Status: draft (awaiting implementation plan)
+Status: historical. Implemented, and since redesigned; the code is the
+reference. Kept for the reasoning and the rejected alternatives.
 Author: Fioravante Souza
 Date: 2026-06-01
 

@@ -15,6 +15,8 @@ common-byte-repetition check.
 
 pub(crate) mod hir_analysis;
 
+use std::borrow::Borrow;
+
 use yara_x_parser::Span;
 
 use crate::compiler::PatternId;
@@ -434,7 +436,7 @@ impl Collector {
                 exact_count,
                 samples,
             }),
-            culprits: hir_analysis::find_culprits(hir.inner()),
+            culprits: hir_analysis::find_culprits(hir.borrow()),
         });
     }
 }
@@ -472,6 +474,10 @@ mod tests {
         assert_eq!(stats.min_len, 2);
         assert_eq!(stats.max_len, 2);
         assert_eq!(stats.samples.len(), super::MAX_SAMPLE_ATOMS);
+        assert!(d.culprits.iter().any(|c| matches!(
+            c,
+            Culprit::LargeClassRepetition { class_size: 52, .. }
+        )));
     }
 
     #[test]
@@ -710,16 +716,5 @@ mod tests {
             SlowReason::from_atom_sizes(std::iter::repeat_n(3, 5000)),
             None
         );
-    }
-
-    #[test]
-    fn records_culprits() {
-        let diags = diagnostics_for(
-            r#"rule test { strings: $a = /[A-Za-z]{2,}/ condition: $a }"#,
-        );
-        assert!(diags[0].culprits.iter().any(|c| matches!(
-            c,
-            Culprit::LargeClassRepetition { class_size: 52, .. }
-        )));
     }
 }

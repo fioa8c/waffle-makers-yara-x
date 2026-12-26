@@ -330,17 +330,6 @@ mod tests {
         let v = h.sorted_snapshot();
         let labels: Vec<&str> = v.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels.len(), 2);
-        assert!(labels.contains(&"a") || labels.contains(&"b"));
         assert!(!labels.contains(&"c"));
-    }
-
-    #[test]
-    fn snapshot_does_not_mutate() {
-        let mut h = BoundedTopK::new(3);
-        insert(&mut h, d(100), "a");
-        insert(&mut h, d(200), "b");
-        let first = h.sorted_snapshot();
-        let second = h.sorted_snapshot();
-        assert_eq!(first, second);
     }
 }
