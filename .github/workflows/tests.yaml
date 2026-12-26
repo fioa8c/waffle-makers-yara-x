@@ -207,8 +207,13 @@ jobs:
         env:
           RUSTFLAGS: ${{ matrix.rust_flags }}
 
+      # The tests must be compiled with `rules-profiling` when the `yr` binary
+      # built above has it: some tests exist only with that feature, and others
+      # only without it. `matrix.args` can't be passed as is, because it can
+      # select `yara-x` too, whose dev-dependencies enable test modules that
+      # the binary doesn't have.
       - name: Run tests for CLI
-        run: cargo test --target ${{ matrix.target }} -p yara-x-cli --bin yr
+        run: cargo test --target ${{ matrix.target }} -p yara-x-cli --bin yr ${{ contains(matrix.args, 'rules-profiling') && '--features=rules-profiling' || '' }}
         env:
           CARGO_BIN_EXE_yr: ${{ github.workspace }}/target/${{ matrix.target }}/debug/yr
           RUSTFLAGS: ${{ matrix.rust_flags }}
