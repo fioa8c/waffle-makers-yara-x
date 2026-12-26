@@ -12,7 +12,7 @@ use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::compiler::{PatternId, RuleInfo};
 use crate::scanner::ProfilingData;
@@ -135,25 +135,20 @@ impl ScanProfile {
             // One shared allocation per scan, however many heaps keep it.
             let label: Arc<str> = Arc::from(label);
 
+            let mut seen = FxHashSet::default();
             for (rule_idx, rule) in rules.iter().enumerate() {
                 // `saturating_sub` is defensive; current >= baseline in the
                 // well-formed case.
                 let cond_delta = time_spent_in_rule[rule_idx]
                     .saturating_sub(self.rule_baseline[rule_idx]);
 
-                let mut pat_delta: u64 = 0;
-                for p in rule.patterns.iter() {
-                    let current = time_spent_in_pattern
-                        .get(&p.pattern_id)
-                        .copied()
-                        .unwrap_or(0);
-                    let baseline = self
-                        .pattern_baseline
-                        .get(&p.pattern_id)
-                        .copied()
-                        .unwrap_or(0);
-                    pat_delta += current.saturating_sub(baseline);
-                }
+                let pat_delta = sum_pattern_times(rule, &mut seen, |id| {
+                    let current =
+                        time_spent_in_pattern.get(&id).copied().unwrap_or(0);
+                    let baseline =
+                        self.pattern_baseline.get(&id).copied().unwrap_or(0);
+                    current.saturating_sub(baseline)
+                });
 
                 let rule_total = cond_delta + pat_delta;
                 if rule_total > 0 {
@@ -189,6 +184,23 @@ pub struct FileTime {
     pub time: Duration,
 }
 
+/// Each compiled pattern has one counter, even when multiple declarations
+/// in the same rule share it. Reuse the set across rules, clearing it so a
+/// different rule can still be credited for the same pattern.
+pub(super) fn sum_pattern_times(
+    rule: &RuleInfo,
+    seen: &mut FxHashSet<PatternId>,
+    time: impl FnMut(PatternId) -> u64,
+) -> u64 {
+    seen.clear();
+    rule.patterns
+        .iter()
+        .map(|p| p.pattern_id)
+        .filter(|id| seen.insert(*id))
+        .map(time)
+        .sum()
+}
+
 impl ScanContext<'_, '_> {
     /// Returns the profiling data of every rule, in the order the rules were
     /// compiled, with no time threshold and no sorting.
@@ -198,19 +210,20 @@ impl ScanContext<'_, '_> {
     /// return entries that line up by index.
     pub(crate) fn rule_times(&self) -> Vec<ProfilingData<'_>> {
         let rules = self.compiled_rules;
+        let mut seen = FxHashSet::default();
         rules
             .rules()
             .iter()
             .zip(self.time_spent_in_rule.iter())
             .enumerate()
             .map(|(rule_idx, (rule, condition_exec_time))| {
-                let pattern_matching_time: u64 = rule
-                    .patterns
-                    .iter()
-                    .filter_map(|p| {
-                        self.time_spent_in_pattern.get(&p.pattern_id)
-                    })
-                    .sum();
+                let pattern_matching_time =
+                    sum_pattern_times(rule, &mut seen, |id| {
+                        self.time_spent_in_pattern
+                            .get(&id)
+                            .copied()
+                            .unwrap_or(0)
+                    });
                 ProfilingData {
                     namespace: rules
                         .ident_pool()

@@ -76,12 +76,10 @@ pub fn exec_check(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
     }
 
     if let Some(filters) = filters {
-        for filter in filters {
-            w.filter(filter);
-        }
+        w.filters(filters)?;
     } else {
         // Default filters are `**/*.yar` and `**/*.yara`.
-        w.filter("**/*.yar").filter("**/*.yara");
+        w.filters(["**/*.yar", "**/*.yara"])?;
     }
 
     w.max_depth(*recursive.unwrap_or(&0));

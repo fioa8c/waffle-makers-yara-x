@@ -279,8 +279,7 @@ where
     for (namespace, path) in paths {
         let mut w = Walker::path(path);
 
-        w.filter("**/*.yar");
-        w.filter("**/*.yara");
+        w.filters(["**/*.yar", "**/*.yara"])?;
 
         compiler.new_namespace(
             namespace

@@ -1362,6 +1362,58 @@ fn rules_profiling_rule_times_covers_every_rule() {
 }
 
 #[cfg(feature = "rules-profiling")]
+#[test]
+fn rules_profiling_counts_shared_patterns_once_per_rule() {
+    let rules = crate::compile(
+        r#"
+rule single { strings: $a = "test" condition: $a }
+rule aliases {
+    strings:
+        $a = "test"
+        $b = "test"
+        $c = "other"
+    condition:
+        any of them
+}
+"#,
+    )
+    .unwrap();
+
+    let mut scanner = Scanner::new(&rules);
+    scanner.per_file_profiling(true);
+
+    // Set deterministic counters to exercise the reporting paths without
+    // depending on how fast a scan runs on this machine.
+    let ctx = scanner.ctx.get_mut();
+    let single_pattern = rules.rules()[0].patterns[0].pattern_id;
+    let aliases = &rules.rules()[1].patterns;
+    assert_eq!(aliases[0].pattern_id, single_pattern);
+    assert_eq!(aliases[1].pattern_id, single_pattern);
+    let other_pattern = aliases[2].pattern_id;
+    assert_ne!(other_pattern, single_pattern);
+
+    let shared_time = Duration::from_millis(60);
+    let other_time = Duration::from_millis(10);
+    ctx.time_spent_in_pattern
+        .insert(single_pattern, shared_time.as_nanos() as u64);
+    ctx.time_spent_in_pattern
+        .insert(other_pattern, other_time.as_nanos() as u64);
+    ctx.profile.record(
+        rules.rules(),
+        &ctx.time_spent_in_rule,
+        &ctx.time_spent_in_pattern,
+        Some("sample"),
+        80_000_000,
+    );
+
+    let times = scanner.rule_times();
+    assert_eq!(times[0].pattern_matching_time, shared_time);
+    assert_eq!(times[1].pattern_matching_time, shared_time + other_time);
+    assert_eq!(times[1].top_offenders[0].time, shared_time + other_time);
+    assert!(scanner.slowest_rules(10).is_empty());
+}
+
+#[cfg(feature = "rules-profiling")]
 const SLOW_RULE: &str = r#"
     rule slow {
       condition:

@@ -22,6 +22,8 @@ use bstr::{BString, ByteSlice};
 use indexmap::IndexMap;
 use protobuf::{MessageDyn, MessageFull};
 use rustc_hash::FxHashMap;
+#[cfg(feature = "rules-profiling")]
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::compiler::{
@@ -40,7 +42,7 @@ use crate::scanner::matches::{
     AddResult, Match, PatternMatches, UnconfirmedMatch, UnconfirmedMatches,
 };
 #[cfg(feature = "rules-profiling")]
-use crate::scanner::profiling::ScanProfile;
+use crate::scanner::profiling::{ScanProfile, sum_pattern_times};
 use crate::scanner::{DataSnippets, ScanError, ScannedData};
 use crate::scanner::{HEARTBEAT_COUNTER, INIT_HEARTBEAT};
 use crate::types::{Array, Map, Struct, TypeValue};
@@ -294,18 +296,16 @@ impl ScanContext<'_, '_> {
         );
 
         let mut result = Vec::with_capacity(self.compiled_rules.num_rules());
+        let mut seen = FxHashSet::default();
 
         for ((rule_idx, rule), condition_exec_time) in iter::zip(
             self.compiled_rules.rules().iter().enumerate(),
             self.time_spent_in_rule.iter(),
         ) {
-            let mut pattern_matching_time = 0;
-            for p in rule.patterns.iter() {
-                if let Some(d) = self.time_spent_in_pattern.get(&p.pattern_id)
-                {
-                    pattern_matching_time += *d;
-                }
-            }
+            let pattern_matching_time =
+                sum_pattern_times(rule, &mut seen, |id| {
+                    self.time_spent_in_pattern.get(&id).copied().unwrap_or(0)
+                });
 
             // Don't track rules that took less 100ms.
             if condition_exec_time + pattern_matching_time > 100_000_000 {
