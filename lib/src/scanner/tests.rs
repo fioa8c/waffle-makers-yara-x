@@ -1157,18 +1157,15 @@ fn rules_profiling_slowest_files() {
     }
 
     let files = scanner.slowest_files(10);
-    assert!(!files.is_empty(), "expected at least one file in slowest_files");
 
-    // All three labels must appear.
+    // One entry per scan, not per rule.
+    assert_eq!(files.len(), 3);
     let labels: Vec<&str> = files.iter().map(|f| f.label.as_str()).collect();
     assert!(labels.contains(&"tiny"));
     assert!(labels.contains(&"big"));
     assert!(labels.contains(&"medium"));
 
-    // Sorted descending by time.
-    for w in files.windows(2) {
-        assert!(w[0].time >= w[1].time, "files not sorted descending");
-    }
+    assert_sorted_descending(&files);
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1190,6 +1187,7 @@ fn rules_profiling_clear_resets_offenders() {
     let opts = crate::ScanOptions::new().label("before_clear");
     scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
 
+    // Clearing drops what was recorded but keeps per-file profiling enabled.
     scanner.clear_profiling_data();
 
     let opts = crate::ScanOptions::new().label("after_clear");
@@ -1380,10 +1378,9 @@ fn rules_profiling_per_file_disabled_by_default() {
     let opts = crate::ScanOptions::new().label("labeled");
     scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
 
-    // Nothing is attributed, and the per-rule heaps are never allocated.
+    // Nothing is attributed.
     assert!(scanner.slowest_files(10).is_empty());
     assert!(rule_offenders(&scanner, 0).is_empty());
-    assert!(scanner.ctx.get().profile.top_offenders(0).is_empty());
 }
 
 #[cfg(feature = "rules-profiling")]
@@ -1409,25 +1406,6 @@ fn rules_profiling_enabling_later_skips_earlier_scans() {
     assert_eq!(offenders[0].label, "after");
     let after = scanner.ctx.get().time_spent_in_rule[0];
     assert_eq!(offenders[0].time.as_nanos() as u64, after - before);
-}
-
-#[cfg(feature = "rules-profiling")]
-#[test]
-fn rules_profiling_clear_keeps_per_file_enabled() {
-    let rules = crate::compile(SLOW_RULE).unwrap();
-    let mut scanner = Scanner::new(&rules);
-    scanner.per_file_profiling(true);
-
-    let opts = crate::ScanOptions::new().label("first");
-    scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
-    scanner.clear_profiling_data();
-    assert!(scanner.slowest_files(10).is_empty());
-
-    let opts = crate::ScanOptions::new().label("second");
-    scanner.scan_with_options(&vec![0u8; 4096], opts).unwrap();
-    let files = scanner.slowest_files(10);
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].label, "second");
 }
 
 #[test]

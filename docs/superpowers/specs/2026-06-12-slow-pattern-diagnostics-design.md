@@ -1,7 +1,8 @@
 # `yr diagnose` — Verbose Slow-Pattern Diagnostics
 
 **Date:** 2026-06-12
-**Status:** Approved
+**Status:** Historical. Implemented, and since redesigned; the code is the
+reference. Kept for the reasoning and the rejected alternatives.
 **Scope:** Fork-internal tool (not targeted at upstream contribution)
 
 ## Problem

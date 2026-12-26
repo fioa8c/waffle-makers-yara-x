@@ -3,11 +3,13 @@ use std::fs;
 #[cfg(feature = "rules-profiling")]
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 #[cfg(feature = "rules-profiling")]
 use std::time::Duration;
 
 use anyhow::{Context, bail};
 use clap::{Arg, ArgAction, ArgMatches, Command, arg};
+use regex::{Captures, Regex};
 use yansi::Color::{Cyan, Red};
 use yansi::Paint;
 
@@ -321,58 +323,23 @@ fn verdict(d: &PatternDiagnostics) -> String {
     }
 }
 
-/// Removes regex-engine flag-group wrappers like `(?-u:...)`, `(?u:...)`,
-/// `(?s:...)` or `(?i:...)` that `regex_syntax`'s HIR printer inserts but a
-/// YARA author never wrote, e.g. `(?-u:[A-Za-z]){2,}` -> `[A-Za-z]{2,}`.
+/// Removes the `(?-u:...)`, `(?m:...)` and `(?mR:...)` wrappers that
+/// `regex_syntax`'s HIR printer inserts but a YARA author never wrote, e.g.
+/// `(?-u:[A-Za-z]){2,}` -> `[A-Za-z]{2,}`.
+///
+/// The printer only wraps a single class, byte or anchor, and escapes any
+/// literal parenthesis, so these groups never contain other groups.
 fn strip_flag_groups(expr: &str) -> String {
-    let bytes = expr.as_bytes();
-    let mut out = String::with_capacity(expr.len());
-    // Stack entry: true = this open paren belongs to a dropped flag group.
-    let mut stack: Vec<bool> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Track whether the current byte is preceded by an unescaped backslash.
-        let escaped = i > 0 && bytes[i - 1] == b'\\' && {
-            // Count consecutive preceding backslashes; odd count → escaped.
-            let n =
-                bytes[..i].iter().rev().take_while(|&&b| b == b'\\').count();
-            n % 2 == 1
-        };
-
-        if !escaped && bytes[i] == b'(' {
-            // Detect `(?<flags>:` where <flags> is a non-empty run of [iusmx-].
-            let rest = &expr[i..];
-            let flag_len = rest
-                .strip_prefix("(?")
-                .and_then(|r| {
-                    r.find(':').filter(|&n| {
-                        n > 0 && r[..n].chars().all(|c| "iusmx-".contains(c))
-                    })
-                })
-                .map(|n| 2 + n + 1); // "(?".len() + flags.len() + ":".len()
-
-            if let Some(skip) = flag_len {
-                stack.push(true);
-                i += skip;
-                continue;
-            }
-            stack.push(false);
-            out.push('(');
-        } else if !escaped && bytes[i] == b')' {
-            if stack.pop() != Some(true) {
-                out.push(')');
-            }
-            // else: closing paren of a dropped flag group — skip it
-        } else {
-            // Push the next full Unicode scalar (handles multibyte chars).
-            let ch = expr[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        i += 1;
-    }
-    out
+    // The first branch consumes escaped characters, so `\(?m:` is not taken
+    // for a group.
+    static FLAG_GROUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\\.|\(\?(?:-u|mR?):((?:\\.|[^\\)])*)\)").unwrap()
+    });
+    FLAG_GROUP
+        .replace_all(expr, |c: &Captures| {
+            c.get(1).map_or(&c[0], |inner| inner.as_str()).to_string()
+        })
+        .into_owned()
 }
 
 fn culprit_text(c: &Culprit) -> String {
@@ -720,13 +687,17 @@ mod tests {
     #[test]
     fn strips_flag_groups() {
         assert_eq!(strip_flag_groups("(?-u:[A-Za-z]){2,}"), "[A-Za-z]{2,}");
-        assert_eq!(strip_flag_groups("(?s:.)*abc"), ".*abc");
-        assert_eq!(strip_flag_groups("(?i:(?-u:ab)|cd)"), "ab|cd");
+        assert_eq!(strip_flag_groups("(?:(?m:^)(?:abc))"), "(?:^(?:abc))");
+        assert_eq!(
+            strip_flag_groups(r"(?:(?-u:\xFF)|(?-u:[\(\)a-z])+)"),
+            r"(?:\xFF|[\(\)a-z]+)"
+        );
         // Non-flag groups are preserved.
         assert_eq!(strip_flag_groups("(abc)+"), "(abc)+");
         assert_eq!(strip_flag_groups("(?:abc)+"), "(?:abc)+");
         // Escaped parens are literal.
         assert_eq!(strip_flag_groups(r"\(?-u:x\)"), r"\(?-u:x\)");
+        assert_eq!(strip_flag_groups(r"\\(?-u:[ab])"), r"\\[ab]");
         // Plain text untouched.
         assert_eq!(strip_flag_groups("abcd"), "abcd");
     }

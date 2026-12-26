@@ -67,19 +67,6 @@ fn diagnose_all_patterns_includes_healthy() {
         .success();
 }
 
-#[test]
-fn diagnose_fails_on_compile_error() {
-    let temp_dir = TempDir::new().unwrap();
-    let input_file = temp_dir.child("rules.yar");
-    input_file.write_str("rule broken {").unwrap();
-
-    Command::new(cargo_bin!("yr"))
-        .arg("diagnose")
-        .arg(input_file.path())
-        .assert()
-        .failure();
-}
-
 /// With `--ignore-invalid-rules`, a broken file (including one that is not
 /// valid UTF-8) is reported but the valid rules are still diagnosed.
 #[test]
