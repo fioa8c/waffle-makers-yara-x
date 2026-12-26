@@ -61,7 +61,8 @@ pub struct PatternDiagnostics {
     /// before atom extraction.
     pub atom_stats: Option<AtomStats>,
     /// Sub-expressions identified as the likely cause of slowness.
-    /// Best-effort: may be empty even for slow patterns.
+    /// Best-effort: may be empty even for slow patterns. Always empty if the
+    /// pattern is not slow.
     pub culprits: Vec<Culprit>,
 }
 
@@ -421,6 +422,12 @@ impl Collector {
             }
         }
 
+        let culprits = if slow_reason.is_some() {
+            hir_analysis::find_culprits(hir.borrow())
+        } else {
+            Vec::new()
+        };
+
         self.record_ids.push(Some(pattern_id));
         self.records.push(PatternDiagnostics {
             namespace,
@@ -436,7 +443,7 @@ impl Collector {
                 exact_count,
                 samples,
             }),
-            culprits: hir_analysis::find_culprits(hir.borrow()),
+            culprits,
         });
     }
 }
@@ -533,11 +540,13 @@ mod tests {
     #[test]
     fn records_healthy_regexp() {
         let diags = diagnostics_for(
-            r#"rule test { strings: $a = /abcd[0-9]efgh/ condition: $a }"#,
+            r#"rule test { strings: $a = /abcdefgh.*/ condition: $a }"#,
         );
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].slow_reason, None);
         assert!(diags[0].atom_stats.as_ref().unwrap().min_len >= 2);
+        // The trailing `.*` would be a culprit if the pattern were slow.
+        assert!(diags[0].culprits.is_empty());
     }
 
     #[test]

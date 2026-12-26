@@ -53,10 +53,11 @@ fn diagnose_all_patterns_includes_healthy() {
     let input_file = temp_dir.child("rules.yar");
     input_file
         .write_str(
-            r#"rule ok_rule { strings: $a = /abcd[0-9]efgh/ condition: $a }"#,
+            r#"rule ok_rule { strings: $a = /abcdefgh.*/ condition: $a }"#,
         )
         .unwrap();
 
+    // The pattern is not slow, so there is nothing to blame or to fix.
     Command::new(cargo_bin!("yr"))
         .arg("diagnose")
         .arg("--all-patterns")
@@ -64,6 +65,9 @@ fn diagnose_all_patterns_includes_healthy() {
         .assert()
         .stdout(predicate::str::contains("ok_rule"))
         .stdout(predicate::str::contains("$a"))
+        .stdout(predicate::str::contains("no slowness detected"))
+        .stdout(predicate::str::contains("culprit").not())
+        .stdout(predicate::str::contains("suggest").not())
         .success();
 }
 
