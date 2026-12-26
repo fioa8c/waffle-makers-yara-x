@@ -75,7 +75,7 @@ pub fn exec_fmt(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
         } else {
             walker.max_depth(0);
         }
-        walker.filter("**/*.yar").filter("**/*.yara");
+        walker.filters(["**/*.yar", "**/*.yara"])?;
 
         walker.walk(
             |file_path| {

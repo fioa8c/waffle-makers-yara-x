@@ -146,8 +146,7 @@ pub fn exec_diagnose(
 
     for (namespace, path) in rules_path {
         let mut w = Walker::path(path);
-        w.filter("**/*.yar");
-        w.filter("**/*.yara");
+        w.filters(["**/*.yar", "**/*.yara"])?;
 
         compiler.new_namespace(namespace.as_deref().unwrap_or("default"));
 
@@ -266,14 +265,12 @@ fn print_json_value(value: &serde_json::Value) {
     println!("{}", serde_json::to_string_pretty(value).unwrap());
 }
 
-/// Returns the 1-based (line, column) of a byte offset within `content`, or
-/// `None` if the offset is out of range.
+/// Returns the 1-based line and character column of a byte offset.
 fn line_col(content: &str, offset: usize) -> Option<(usize, usize)> {
-    let before = content.as_bytes().get(..offset)?;
-    let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
-    let line_start =
-        before.iter().rposition(|&b| b == b'\n').map(|p| p + 1).unwrap_or(0);
-    Some((line, offset - line_start + 1))
+    let before = content.get(..offset)?;
+    let line = before.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
+    Some((line, before[line_start..].chars().count() + 1))
 }
 
 /// Culprits with their rendered text deduplicated, preserving order.
@@ -616,7 +613,10 @@ fn scan_sample(
         },
     )?;
 
-    if scanned == 0 && skipped > 0 {
+    if scanned == 0 {
+        if skipped == 0 {
+            bail!("no sample files found in `{}`", sample_path.display());
+        }
         bail!(
             "none of the {} sample file(s) in `{}` could be scanned",
             skipped,

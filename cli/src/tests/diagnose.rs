@@ -138,6 +138,28 @@ fn diagnose_json_output() {
     assert_eq!(entries[0]["namespace"], "default");
 }
 
+#[test]
+fn diagnose_reports_unicode_columns() {
+    let temp_dir = TempDir::new().unwrap();
+    let rules_file = temp_dir.child("unicode.yar");
+    rules_file
+        .write_str(
+            "\nrule sample { /* café 😀 */ strings: $a = /[A-Za-z]{2,}/ condition: $a }",
+        )
+        .unwrap();
+
+    let assert = Command::new(cargo_bin!("yr"))
+        .args(["diagnose", "--output-format=json"])
+        .arg(rules_file.path())
+        .assert()
+        .success();
+
+    let report: serde_json::Value =
+        serde_json::from_slice(&assert.get_output().stdout).unwrap();
+    assert_eq!(report[0]["line"], 2);
+    assert_eq!(report[0]["column"], 37);
+}
+
 /// Same-named rules in different namespaces stay apart, and a slow pattern
 /// shared by two rules is reported for both, even though it is compiled
 /// once.
@@ -361,6 +383,24 @@ fn diagnose_scan_fails_on_missing_sample_path() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("can't open"));
+}
+
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn diagnose_scan_fails_on_empty_sample_directory() {
+    let rules_dir = TempDir::new().unwrap();
+    let rules_file = rules_dir.child("rules.yar");
+    rules_file.write_str("rule sample { condition: true }").unwrap();
+    let sample_dir = TempDir::new().unwrap();
+
+    Command::new(cargo_bin!("yr"))
+        .args(["diagnose", "--output-format=json", "--scan"])
+        .arg(sample_dir.path())
+        .arg(rules_file.path())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("no sample files found"));
 }
 
 /// An unreadable sample is reported and skipped; the remaining samples are

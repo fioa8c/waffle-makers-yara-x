@@ -251,7 +251,8 @@ limit is set to 100 or less.
 Specify the output format. Available options are `text`, `ndjson` and `json`.
 By default, the output format is `text`. The `ndjson` format, which stands for
 newline-delimited JSON, presents the results as one JSON object per line, while
-the `json` format outputs a single JSON object the end of the scan.
+the `json` format outputs a single JSON object at the end of the scan.
+With `--profiling`, `json` and `ndjson` send the profiling report to stderr.
 
 This is an example of the output produced by the `ndjson` format, where each
 JSON object details the matches for a single file:

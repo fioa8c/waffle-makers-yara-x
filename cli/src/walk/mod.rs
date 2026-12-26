@@ -8,7 +8,7 @@ use std::{io, thread};
 
 use anyhow::{Context, bail};
 use crossbeam::channel::{RecvTimeoutError, SendError, Sender};
-use ignore::overrides::OverrideBuilder;
+use ignore::overrides::{Override, OverrideBuilder};
 use walkdir::WalkDir;
 
 use crate::console::{Console, Draw};
@@ -43,7 +43,7 @@ pub struct Walker<'a> {
     file_list: bool,
     /// A list of filters applied to the files being walked, those that don't
     /// match at least one of the filters are ignored.
-    filters: Vec<String>,
+    filters: Option<Override>,
     /// Literal paths to skip, together with their descendants.
     exclusions: Exclusions,
     /// When walking a directory, the maximum recursion depth. `None` means
@@ -61,7 +61,7 @@ impl<'a> Walker<'a> {
     pub fn path(path: &'a Path) -> Self {
         Self {
             path,
-            filters: Vec::new(),
+            filters: None,
             exclusions: Exclusions::default(),
             file_list: false,
             max_depth: None,
@@ -76,7 +76,7 @@ impl<'a> Walker<'a> {
     pub fn file_list(path: &'a Path) -> Self {
         Self {
             path,
-            filters: Vec::new(),
+            filters: None,
             exclusions: Exclusions::default(),
             file_list: true,
             max_depth: None,
@@ -84,11 +84,10 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Adds a glob pattern that controls which files will be processed.
+    /// Sets the glob patterns that control which files will be processed.
     ///
-    /// When one or more filters are added, only those files with a path that
-    /// matches at least one of the filters will be processed. By default, all
-    /// files are processed.
+    /// When filters are set, only files with paths matching the filters will
+    /// be processed. With an empty list, all files are processed.
     ///
     /// Patterns can contain the following wildcards:
     ///
@@ -109,9 +108,24 @@ impl<'a> Walker<'a> {
     ///
     /// - `**/my_dir/*.yara`: Files directly contained in a dir named `my_dir`.
     ///
-    pub fn filter(&mut self, filter: &str) -> &mut Self {
-        self.filters.push(filter.to_string());
-        self
+    pub fn filters(
+        &mut self,
+        filters: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> anyhow::Result<()> {
+        // Matching uses paths relative to the walk root.
+        let mut builder = OverrideBuilder::new("");
+        let mut filters = filters.into_iter().peekable();
+        if filters.peek().is_none() {
+            self.filters = None;
+            return Ok(());
+        }
+        for filter in filters {
+            let filter = filter.as_ref();
+            // Anchor a bare `*` to keep it from matching in subdirectories.
+            builder.add(if filter == "*" { "/*" } else { filter })?;
+        }
+        self.filters = Some(builder.build()?);
+        Ok(())
     }
 
     /// Sets the literal paths excluded from the walk, together with their
@@ -255,23 +269,6 @@ impl<'a> Walker<'a> {
             return Ok(());
         }
 
-        // Compile glob filters (if any) using `ignore`'s override matcher.
-        // Patterns are matched against root-relative paths (already stripped
-        // of `self.path`), so the override root is empty. When no filters are
-        // configured (e.g., `yr scan`), skip glob matching entirely.
-        let patterns = if self.filters.is_empty() {
-            None
-        } else {
-            let mut builder = OverrideBuilder::new("");
-            for filter in &self.filters {
-                // In `ignore`, a bare `*` matches inside subdirectories too;
-                // anchor it as `/*` so it only matches top-level entries,
-                // preserving `globwalk`'s behavior.
-                builder.add(if filter == "*" { "/*" } else { filter })?;
-            }
-            Some(builder.build()?)
-        };
-
         // Configure `WalkDir`. `self.max_depth` counts subdirectory levels
         // below the root (`0` means direct files only), whereas `WalkDir`
         // counts the root itself as depth `0`, hence `max_depth + 1`.
@@ -298,7 +295,7 @@ impl<'a> Walker<'a> {
 
             // Prune directories explicitly ignored by a negated `!` glob
             // filter.
-            patterns
+            self.filters
                 .as_ref()
                 .is_none_or(|p| !p.matched(relative, true).is_ignore())
         });
@@ -327,7 +324,7 @@ impl<'a> Walker<'a> {
             // When glob filters are active, only keep entries matching at least
             // one positive (whitelist) pattern. Checking this before resolving
             // symlinks avoids extra `stat` calls on non-matching links.
-            if let Some(patterns) = &patterns
+            if let Some(patterns) = &self.filters
                 && !patterns
                     .matched(
                         entry.path().strip_prefix(self.path).unwrap(),
@@ -513,12 +510,14 @@ impl<'a> ParWalker<'a> {
         self
     }
 
-    /// Adds a glob pattern that controls which files will be processed.
+    /// Sets the glob patterns that control which files will be processed.
     ///
-    /// See [`Walker::filter`] for details.
-    pub fn filter(&mut self, filter: &str) -> &mut Self {
-        self.walker.filter(filter);
-        self
+    /// See [`Walker::filters`] for details.
+    pub fn filters(
+        &mut self,
+        filters: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> anyhow::Result<()> {
+        self.walker.filters(filters)
     }
 
     pub fn metadata_filter(

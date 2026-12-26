@@ -433,6 +433,24 @@ fn filter() {
 }
 
 #[test]
+fn filter_rejects_invalid_glob() {
+    let target_dir = TempDir::new().unwrap();
+    target_dir.child("sample.txt").write_str("sample").unwrap();
+
+    Command::new(cargo_bin!("yr"))
+        .arg("scan")
+        .arg("--output-format=json")
+        .arg("--filter")
+        .arg("[")
+        .arg("src/tests/testdata/true.yar")
+        .arg(target_dir.path())
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("error parsing glob '['"));
+}
+
+#[test]
 fn filter_rejects_file_target() {
     Command::new(cargo_bin!("yr"))
         .arg("scan")
@@ -602,6 +620,37 @@ fn json_output_single_meta_not_array() {
     assert!(meta["bool"].is_boolean());
     assert!(meta["int"].is_i64());
     assert!(meta["float"].is_f64());
+}
+
+#[cfg(feature = "rules-profiling")]
+#[test]
+fn profiling_preserves_structured_output() {
+    for format in ["json", "ndjson"] {
+        let assert = Command::new(cargo_bin!("yr"))
+            .arg("scan")
+            .arg("--profiling")
+            .args(["--output-format", format])
+            .arg("src/tests/testdata/true.yar")
+            .arg("src/tests/testdata/dummy.file")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("PROFILING INFORMATION"));
+
+        let stdout = &assert.get_output().stdout;
+        if format == "json" {
+            let report: serde_json::Value =
+                serde_json::from_slice(stdout).unwrap();
+            assert_eq!(report["matches"][0]["rule"], "always_true");
+        } else {
+            let records: Vec<serde_json::Value> = std::str::from_utf8(stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0]["rules"][0]["identifier"], "always_true");
+        }
+    }
 }
 
 #[cfg(feature = "rules-profiling")]

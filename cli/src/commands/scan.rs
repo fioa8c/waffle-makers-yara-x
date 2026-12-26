@@ -318,9 +318,7 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
     }
 
     if let Some(filters) = filters {
-        for filter in filters {
-            w.filter(filter);
-        }
+        w.filters(filters)?;
     }
 
     if let Some(limit) = cpu_limit {
@@ -344,7 +342,8 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let output_handler = match args.get_one::<OutputFormats>("output-format") {
+    let output_format = args.get_one::<OutputFormats>("output-format");
+    let output_handler = match output_format {
         Some(OutputFormats::Json) => {
             Box::new(JsonOutputHandler::new(args.into()))
                 as Box<dyn OutputHandler>
@@ -543,26 +542,36 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
 
     #[cfg(feature = "rules-profiling")]
     if profiling {
+        use std::io::{self, Write};
+
+        let mut report: Box<dyn Write> = match output_format {
+            Some(OutputFormats::Json | OutputFormats::Ndjson) => {
+                Box::new(io::stderr().lock())
+            }
+            None | Some(OutputFormats::Text) => Box::new(io::stdout().lock()),
+        };
         let mut mer = slowest_rules.lock().unwrap();
         // Don't report rules that took less than 100ms in total, the same
         // threshold `Scanner::slowest_rules` applies to a single scanner.
         mer.retain(|r| r.total_time > Duration::from_millis(100));
 
-        println!("\n«««««««««««« PROFILING INFORMATION »»»»»»»»»»»»");
+        writeln!(report, "\n«««««««««««« PROFILING INFORMATION »»»»»»»»»»»»")?;
 
         if mer.is_empty() {
-            println!(
+            writeln!(
+                report,
                 "\n{}",
                 "No profiling information gathered, all rules were very fast."
                     .paint(Green)
                     .bold()
-            );
+            )?;
         } else {
             // Sort by total time in descending order.
             mer.sort_by(|a, b| b.total_time.cmp(&a.total_time));
-            println!("\n{}", "Slowest rules:".paint(Red).bold());
+            writeln!(report, "\n{}", "Slowest rules:".paint(Red).bold())?;
             for r in mer.iter().take(10) {
-                println!(
+                writeln!(
+                    report,
                     r#"
 * rule                 : {}
   namespace            : {}
@@ -574,16 +583,17 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
                     r.pattern_matching_time,
                     r.condition_exec_time,
                     r.total_time
-                );
+                )?;
                 if !r.top_offenders.is_empty() {
-                    println!("  top offending files  :");
+                    writeln!(report, "  top offending files  :")?;
                     for (idx, f) in r.top_offenders.iter().enumerate() {
-                        println!(
+                        writeln!(
+                            report,
                             "    {:>2}. {:<40} {:?}",
                             idx + 1,
                             f.label,
                             f.time
-                        );
+                        )?;
                     }
                 }
             }
@@ -593,14 +603,15 @@ pub fn exec_scan(args: &ArgMatches, config: &Config) -> anyhow::Result<()> {
         if !files.is_empty() {
             files.sort_by_key(|f| Reverse(f.time));
             files.truncate(10);
-            println!("\n{}", "Slowest files:".paint(Red).bold());
+            writeln!(report, "\n{}", "Slowest files:".paint(Red).bold())?;
             for f in files.iter() {
-                println!(
+                writeln!(
+                    report,
                     r#"
 * file                 : {}
   TOTAL                : {:?}"#,
                     f.label, f.time
-                );
+                )?;
             }
         }
     }
